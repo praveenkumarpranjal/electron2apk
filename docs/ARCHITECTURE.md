@@ -45,6 +45,18 @@ flowchart LR
 - `default = ["pty", "sqlite", "keytar", "zlib"]`
 - `--specialize` passes `--no-default-features --features <detected>` so unused native adapters and `flate2` compression tables are stripped at link time (`4.13 MB` full → `4.00 MB` minimal / `4.10 MB` Draw.io).
 
+## Autonomous Compatibility Repair
+
+Missing modules resolve to path-aware recording stubs ([bootstrap.rs](../crates/android-rt/src/bootstrap.rs)). These record the call signature, sanitized argument samples, Boa stack, and observed behavior into the gap model in [gaps.rs](../crates/android-rt/src/gaps.rs). `electron2apk repair` ([repair/](../crates/electron2apk-cli/src/repair/)) does the following:
+
+1. Boots the main process on the host through [session.rs](../crates/android-rt/src/session.rs).
+2. Generates candidate JS adapters.
+3. Differentially tests each candidate against desktop Node.js/Electron, looping on failure.
+4. Replays the workload with the candidate set.
+5. Packages approved, hash-pinned adapters into `assets/app/e2a-adapters/`. The runtime then prefers them over `node_modules` for their exact specifier, but never over built-ins.
+
+See [REPAIR_ENGINE.md](REPAIR_ENGINE.md).
+
 ## Adding a Native Adapter (Contributor Guide)
 
 1. **Expose the Android API** in `native_adapters_java()` inside [templates.rs](../crates/electron2apk-cli/src/templates.rs). Because the JS engine runs on the `"electron-main-rs"` pthread, JNI calls use the `JavaVM` and `GlobalRef` cached during `nativeInit`.

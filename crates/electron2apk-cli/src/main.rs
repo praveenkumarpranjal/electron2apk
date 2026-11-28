@@ -1,4 +1,5 @@
 mod apk_builder;
+mod repair;
 mod templates;
 mod toolchain;
 
@@ -84,7 +85,136 @@ enum Commands {
         /// ADB device serial (e.g. 192.168.1.38:38937)
         #[arg(long)]
         device: Option<String>,
+        /// Package developer-approved compatibility adapters from a repair workspace
+        #[arg(long, value_name = "REPAIR_WORKSPACE")]
+        adapters: Option<PathBuf>,
     },
+    /// Autonomous Compatibility Repair Engine: capture gaps, generate + differentially test adapters
+    Repair {
+        #[command(subcommand)]
+        action: RepairAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum RepairAction {
+    /// Launch the app, detect unsupported APIs, generate and test adapters, replay, and request approval
+    Run {
+        /// Path to app.asar, MyApp.dmg, MyApp.zip, MyApp.app, or Electron folder
+        input: PathBuf,
+        /// Repair workspace directory (state, candidates, Kiro specs, approved adapters)
+        #[arg(long, default_value = "e2a-repair")]
+        workspace: PathBuf,
+        /// Additional gap reports to merge (device __e2a_compat_gaps.json or `repair pull` output)
+        #[arg(long = "gaps")]
+        gaps: Vec<PathBuf>,
+        /// IPC workload to replay against the main process (JSON: {settleMs, steps:[{invoke|send|waitMs}]})
+        #[arg(long)]
+        workload: Option<PathBuf>,
+        /// Candidate generator: `builtin` (default) or a shell command (e.g. a Kiro CLI wrapper)
+        #[arg(long)]
+        generator: Option<String>,
+        /// Desktop reference runtime: Node.js (default) or an Electron binary (run as Node)
+        #[arg(long)]
+        reference_bin: Option<String>,
+        /// Directory whose node_modules holds the real desktop modules (default: input dir or cwd)
+        #[arg(long)]
+        reference_dir: Option<PathBuf>,
+        /// Maximum generate → test iterations per module
+        #[arg(long, default_value_t = 3)]
+        max_attempts: u32,
+        /// Restrict repair to these module specifiers (repeatable)
+        #[arg(long = "module")]
+        modules: Vec<String>,
+        /// Never prompt for approval (leave passing candidates awaiting approval)
+        #[arg(long)]
+        no_prompt: bool,
+        /// Regenerate modules that were already approved or rejected
+        #[arg(long)]
+        force: bool,
+    },
+    /// Re-test a module's adapter.js after editing it (e.g. via the generated Kiro spec)
+    Verify {
+        module: String,
+        #[arg(long, default_value = "e2a-repair")]
+        workspace: PathBuf,
+        #[arg(long)]
+        reference_bin: Option<String>,
+        #[arg(long)]
+        reference_dir: Option<PathBuf>,
+    },
+    /// Approve a tested adapter (pins its SHA-256 for packaging)
+    Approve {
+        module: String,
+        #[arg(long, default_value = "e2a-repair")]
+        workspace: PathBuf,
+    },
+    /// Reject an adapter so it is never packaged
+    Reject {
+        module: String,
+        #[arg(long, default_value = "e2a-repair")]
+        workspace: PathBuf,
+    },
+    /// Show repair status for every module in a workspace
+    Status {
+        #[arg(long, default_value = "e2a-repair")]
+        workspace: PathBuf,
+    },
+    /// Pull structured gap traces from a device's logcat into a gap report
+    Pull {
+        #[arg(short, long, default_value = "e2a-device-gaps.json")]
+        output: PathBuf,
+        /// ADB device serial
+        #[arg(long)]
+        device: Option<String>,
+        /// Clear logcat after pulling
+        #[arg(long)]
+        clear: bool,
+    },
+}
+
+fn cmd_repair(action: RepairAction) -> Result<(), String> {
+    match action {
+        RepairAction::Run {
+            input,
+            workspace,
+            gaps,
+            workload,
+            generator,
+            reference_bin,
+            reference_dir,
+            max_attempts,
+            modules,
+            no_prompt,
+            force,
+        } => repair::cmd_run(&repair::RunOptions {
+            input,
+            workspace,
+            gaps_files: gaps,
+            workload,
+            generator: repair::generator::Generator::parse(generator.as_deref()),
+            reference_bin,
+            reference_dir,
+            max_attempts,
+            modules,
+            no_prompt,
+            force,
+        }),
+        RepairAction::Verify {
+            module,
+            workspace,
+            reference_bin,
+            reference_dir,
+        } => repair::cmd_verify(&workspace, &module, reference_bin, reference_dir),
+        RepairAction::Approve { module, workspace } => repair::cmd_approve(&workspace, &module),
+        RepairAction::Reject { module, workspace } => repair::cmd_reject(&workspace, &module),
+        RepairAction::Status { workspace } => repair::cmd_status(&workspace),
+        RepairAction::Pull {
+            output,
+            device,
+            clear,
+        } => repair::cmd_pull(device.as_deref(), &output, clear),
+    }
 }
 
 fn fmt_bytes(b: u64) -> String {
@@ -236,20 +366,11 @@ struct ConformanceCase {
     error_code: Option<String>,
 }
 
-fn find_node_bin() -> String {
-    for candidate in ["/opt/homebrew/bin/node", "/usr/local/bin/node"] {
-        if Path::new(candidate).is_file() {
-            return candidate.to_string();
-        }
-    }
-    "node".to_string()
-}
-
 fn cmd_conformance(suite: &Path, report_out: &Path) -> Result<(), String> {
     if !suite.is_file() {
         return Err(format!("Conformance suite not found: {}", suite.display()));
     }
-    let node_bin = find_node_bin();
+    let node_bin = repair::find_node_bin();
     let node_ver_out = Command::new(&node_bin)
         .arg("--version")
         .output()
@@ -352,6 +473,7 @@ fn main() {
         Commands::Doctor => cmd_doctor(),
         Commands::Inspect { input } => cmd_inspect(&input),
         Commands::Conformance { suite, report } => cmd_conformance(&suite, &report),
+        Commands::Repair { action } => cmd_repair(action),
         Commands::PackAsar { dir, output } => pack_asar(&dir, &output)
             .map(|info| {
                 println!(
@@ -374,6 +496,7 @@ fn main() {
             install,
             run,
             device,
+            adapters,
         } => Toolchain::discover().and_then(|tc| {
             let report = build_apk(
                 &tc,
@@ -388,6 +511,7 @@ fn main() {
                     install,
                     run,
                     device,
+                    adapters,
                 },
             )?;
             println!("Built Android APK successfully!");
@@ -403,6 +527,13 @@ fn main() {
                 println!(
                     "  Specialized  : --no-default-features --features [{}]",
                     feats.join(",")
+                );
+            }
+            if !report.adapters.is_empty() {
+                println!(
+                    "  Adapters     : {} approved repair adapter(s) [{}]",
+                    report.adapters.len(),
+                    report.adapters.join(", ")
                 );
             }
             println!("  Output APK   : {}", report.output_apk.display());

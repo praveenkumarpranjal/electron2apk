@@ -1,9 +1,19 @@
 mod adapters;
 mod bootstrap;
 mod engine;
+pub mod gaps;
 mod module_loader;
 #[cfg(feature = "pty")]
 mod pty;
+pub mod session;
+
+pub use gaps::{CompatGap, GapEvent};
+
+/// Directory (inside the staged app) holding approved compatibility adapters.
+/// Must not start with `_` or `.`: aapt2's default ignore-assets pattern drops those.
+pub const ADAPTERS_DIR_NAME: &str = "e2a-adapters";
+/// Adapter registry file inside [`ADAPTERS_DIR_NAME`].
+pub const ADAPTERS_MANIFEST_NAME: &str = "manifest.json";
 
 use base64::Engine as _;
 use boa_engine::builtins::promise::PromiseState;
@@ -77,13 +87,6 @@ pub struct TelemetrySnapshot {
     pub last_ipc_us: u64,
     pub total_ipc_us: u64,
     pub compat_gaps_count: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CompatGap {
-    pub module: String,
-    pub symbol: String,
-    pub count: u64,
 }
 
 enum RuntimeCmd {
@@ -820,31 +823,54 @@ fn host_record_compat_gap(
 ) -> JsResult<JsValue> {
     let module = arg_str(args, 0, ctx)?;
     let symbol = arg_str(args, 1, ctx)?;
-    let (report_path, snapshot_json, is_new) = with_state(|s| {
-        let mut is_new = false;
-        if let Some(existing) = s
-            .compat_gaps
-            .iter_mut()
-            .find(|g| g.module == module && g.symbol == symbol)
-        {
-            existing.count += 1;
-        } else {
-            is_new = true;
-            s.compat_gaps.push(CompatGap {
-                module: module.clone(),
-                symbol: symbol.clone(),
-                count: 1,
-            });
+    let detail = args.get_or_undefined(2);
+    let mut event: GapEvent = if detail.is_undefined() || detail.is_null() {
+        GapEvent::default()
+    } else {
+        serde_json::from_str(&detail.to_string(ctx)?.to_std_string_escaped()).unwrap_or_default()
+    };
+    if event.kind.is_empty() {
+        event.kind = match symbol.as_str() {
+            "<import>" => "import".into(),
+            "<call>" => "call".into(),
+            _ => "get".into(),
+        };
+    }
+
+    // Capture the JS call stack (function names, innermost first), skipping the
+    // bootstrap's own recording-stub frames.
+    let stack: Vec<String> = ctx
+        .stack_trace()
+        .map(|f| f.code_block().name().to_std_string_escaped())
+        .filter(|n| !n.starts_with("__e2a"))
+        .map(|n| if n.is_empty() { "<anonymous>".to_string() } else { n })
+        .take(gaps::GAP_STACK_LIMIT)
+        .collect();
+
+    let (report_path, snapshot_json, changed, is_new) = with_state(|s| {
+        let before = s.compat_gaps.len();
+        let changed = gaps::merge_gap_event(&mut s.compat_gaps, &module, &symbol, &event, &stack);
+        let is_new = s.compat_gaps.len() > before;
+        if is_new {
             if let Some(ref ctr) = s.compat_gaps_counter {
                 ctr.store(s.compat_gaps.len() as u64, Ordering::Relaxed);
             }
         }
+        let count = s
+            .compat_gaps
+            .iter()
+            .find(|g| g.module == module && g.symbol == symbol)
+            .map(|g| g.count)
+            .unwrap_or(1);
         let path = s.user_data_dir.join("__e2a_compat_gaps.json");
-        let payload = serde_json::json!({
-            "recordedGaps": s.compat_gaps,
-            "conformanceStub": s.compat_gaps.iter().map(|g| format!("// TODO shim {mod}.{sym}", r#mod = g.module, sym = g.symbol)).collect::<Vec<_>>(),
-        });
-        (path, serde_json::to_string_pretty(&payload).unwrap_or_default(), is_new)
+        // Rewrite the report when evidence changed, and periodically to refresh counters,
+        // so hot loops over a stubbed API do not hammer storage.
+        let json = if changed || count % 64 == 0 {
+            serde_json::to_string_pretty(&gaps::gap_report_json(&s.compat_gaps)).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        (path, json, changed, is_new)
     });
     if is_new {
         android_log(
@@ -852,11 +878,42 @@ fn host_record_compat_gap(
             &format!("[CompatGap] Missing capability accessed: {module}.{symbol}"),
         );
     }
-    if let Some(parent) = report_path.parent() {
-        let _ = fs::create_dir_all(parent);
+    if changed {
+        emit_gap_trace(&module, &symbol, &event, &stack);
     }
-    let _ = fs::write(&report_path, snapshot_json.as_bytes());
+    if !snapshot_json.is_empty() {
+        if let Some(parent) = report_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&report_path, snapshot_json.as_bytes());
+    }
     Ok(JsValue::from(true))
+}
+
+/// Emit a single-line structured trace to logcat so `electron2apk repair pull` can harvest
+/// gap evidence from release (non-debuggable) builds. Host builds stay quiet.
+#[allow(unused_variables)]
+fn emit_gap_trace(module: &str, symbol: &str, event: &GapEvent, stack: &[String]) {
+    #[cfg(target_os = "android")]
+    {
+        // Keep well under the ~4 KiB logcat line limit; drop argument samples first.
+        const MAX_LINE: usize = 3600;
+        let mut trace = gaps::GapTrace {
+            module: module.to_string(),
+            symbol: symbol.to_string(),
+            event: event.clone(),
+            stack: stack.to_vec(),
+        };
+        let mut line = serde_json::to_string(&trace).unwrap_or_default();
+        if line.len() > MAX_LINE {
+            trace.event.args = Some(serde_json::json!([{ "$truncated": true }]));
+            trace.event.path = None;
+            line = serde_json::to_string(&trace).unwrap_or_default();
+        }
+        if line.len() <= MAX_LINE {
+            android_log("warn", &format!("{}{line}", gaps::GAP_TRACE_MARKER));
+        }
+    }
 }
 
 fn host_schedule_timer(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -1171,7 +1228,7 @@ fn register_host_bindings(ctx: &mut Context) -> JsResult<()> {
         .function(NativeFunction::from_fn_ptr(host_clipboard_write), js_string!("clipboardWrite"), 1)
         .function(NativeFunction::from_fn_ptr(host_telemetry), js_string!("telemetry"), 0)
         .function(NativeFunction::from_fn_ptr(host_log), js_string!("log"), 2)
-        .function(NativeFunction::from_fn_ptr(host_record_compat_gap), js_string!("recordCompatGap"), 2)
+        .function(NativeFunction::from_fn_ptr(host_record_compat_gap), js_string!("recordCompatGap"), 3)
         .function(NativeFunction::from_fn_ptr(host_schedule_timer), js_string!("scheduleTimer"), 3)
         .function(NativeFunction::from_fn_ptr(host_cancel_timer), js_string!("cancelTimer"), 1)
         .function(NativeFunction::from_fn_ptr(host_zlib_transform), js_string!("zlibTransform"), 2)
@@ -1617,58 +1674,124 @@ fn run_worker_loop(
     }
 }
 
+/// Install a fresh, isolated `WorkerState` on the current thread (used by host-side
+/// conformance runs, repair harnesses, and replay sessions; never by the JNI bridge).
+fn install_isolated_worker_state(files_dir: &Path, cache_dir: &Path, app_dir: &Path, app_name: &str) {
+    let (dummy_tx, _dummy_rx) = mpsc::channel();
+    WORKER_STATE.with(|cell| {
+        *cell.borrow_mut() = Some(WorkerState {
+            files_dir: files_dir.to_path_buf(),
+            cache_dir: cache_dir.to_path_buf(),
+            app_dir: app_dir.to_path_buf(),
+            user_data_dir: files_dir.join("userData"),
+            docs_dir: files_dir.join("documents"),
+            extra_allowed_roots: Vec::new(),
+            app_name: app_name.to_string(),
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            allowed_caps: HashSet::new(),
+            window_cfg: WindowConfig {
+                ok: true,
+                title: app_name.to_string(),
+                entry_html: String::new(),
+                entry_query: String::new(),
+                preload_script: None,
+                background_color: "#000000".into(),
+                width: 800,
+                height: 600,
+                error: None,
+            },
+            clipboard_text: String::new(),
+            pending_ipc: HashMap::new(),
+            timers: Vec::new(),
+            compat_gaps: Vec::new(),
+            compat_gaps_counter: None,
+            renderer_events: Arc::new(Mutex::new(Vec::new())),
+            has_renderer_events: Arc::new(AtomicBool::new(false)),
+            cmd_tx: dummy_tx,
+            next_req_id: 1,
+            uuid_seq: 1,
+        });
+    });
+}
+
+fn current_compat_gaps() -> Vec<CompatGap> {
+    WORKER_STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|s| s.compat_gaps.clone())
+            .unwrap_or_default()
+    })
+}
+
+/// Copy an adapter directory (`manifest.json` + adapter `.js` files) into
+/// `<app_dir>/e2a-adapters`, replacing any previous adapter set.
+pub fn install_adapters(adapters_src: &Path, app_dir: &Path) -> Result<(), String> {
+    let dest = app_dir.join(ADAPTERS_DIR_NAME);
+    if dest.exists() {
+        fs::remove_dir_all(&dest).map_err(|e| format!("Failed clearing {}: {e}", dest.display()))?;
+    }
+    fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+    let manifest = adapters_src.join(ADAPTERS_MANIFEST_NAME);
+    if !manifest.is_file() {
+        return Err(format!("Adapter manifest missing: {}", manifest.display()));
+    }
+    for entry in fs::read_dir(adapters_src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let p = entry.path();
+        let is_payload = p.is_file()
+            && p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e == "js" || e == "json");
+        if is_payload {
+            fs::copy(&p, dest.join(entry.file_name())).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Result of running an isolated ESM script inside `BoaMainEngine`.
+#[derive(Debug, Clone)]
+pub struct ScriptRun {
+    /// Value of `globalThis.__conformanceResultJson` once `__conformanceDone` is set.
+    pub json: String,
+    /// Compatibility gaps recorded while the script ran (residual gaps).
+    pub gaps: Vec<CompatGap>,
+}
+
 /// Run an isolated ESM differential conformance script inside `BoaMainEngine` and return its JSON results.
 pub fn run_conformance_script(script_path: &Path, work_dir: &Path) -> Result<String, String> {
+    run_script_with_adapters(script_path, work_dir, None, Duration::from_secs(3)).map(|r| r.json)
+}
+
+/// Run an isolated ESM script (conformance suite or repair harness) inside `BoaMainEngine`,
+/// optionally with a compatibility adapter set installed, and collect results plus residual gaps.
+pub fn run_script_with_adapters(
+    script_path: &Path,
+    work_dir: &Path,
+    adapters_dir: Option<&Path>,
+    timeout: Duration,
+) -> Result<ScriptRun, String> {
     let script_path = script_path
         .canonicalize()
-        .map_err(|e| format!("Failed resolving conformance script {}: {e}", script_path.display()))?;
+        .map_err(|e| format!("Failed resolving script {}: {e}", script_path.display()))?;
     let work_dir = work_dir.to_path_buf();
+    let adapters_dir = adapters_dir.map(Path::to_path_buf);
 
     let handle = thread::Builder::new()
         .name("e2a-conformance".into())
         .stack_size(12 * 1024 * 1024)
-        .spawn(move || -> Result<String, String> {
+        .spawn(move || -> Result<ScriptRun, String> {
             let files_dir = work_dir.join("files");
             let cache_dir = work_dir.join("cache");
             let app_dir = work_dir.join("app");
             fs::create_dir_all(&app_dir).map_err(|e| e.to_string())?;
             fs::copy(&script_path, app_dir.join("suite.mjs")).map_err(|e| e.to_string())?;
+            if let Some(ref src) = adapters_dir {
+                install_adapters(src, &app_dir)?;
+            }
 
-            let (dummy_tx, _dummy_rx) = mpsc::channel();
-            WORKER_STATE.with(|cell| {
-                *cell.borrow_mut() = Some(WorkerState {
-                    files_dir: files_dir.clone(),
-                    cache_dir: cache_dir.clone(),
-                    app_dir: app_dir.clone(),
-                    user_data_dir: files_dir.join("userData"),
-                    docs_dir: files_dir.join("documents"),
-                    extra_allowed_roots: Vec::new(),
-                    app_name: "e2a-conformance".into(),
-                    app_version: "0.4.0".into(),
-                    allowed_caps: HashSet::new(),
-                    window_cfg: WindowConfig {
-                        ok: true,
-                        title: "conformance".into(),
-                        entry_html: String::new(),
-                        entry_query: String::new(),
-                        preload_script: None,
-                        background_color: "#000000".into(),
-                        width: 800,
-                        height: 600,
-                        error: None,
-                    },
-                    clipboard_text: String::new(),
-                    pending_ipc: HashMap::new(),
-                    timers: Vec::new(),
-                    compat_gaps: Vec::new(),
-                    compat_gaps_counter: None,
-                    renderer_events: Arc::new(Mutex::new(Vec::new())),
-                    has_renderer_events: Arc::new(AtomicBool::new(false)),
-                    cmd_tx: dummy_tx,
-                    next_req_id: 1,
-                    uuid_seq: 1,
-                });
-            });
+            install_isolated_worker_state(&files_dir, &cache_dir, &app_dir, "e2a-conformance");
 
             let mut engine = BoaMainEngine::new();
             let cfg = engine.init(
@@ -1677,14 +1800,14 @@ pub fn run_conformance_script(script_path: &Path, work_dir: &Path) -> Result<Str
                 app_dir,
                 "suite.mjs".into(),
                 "e2a-conformance".into(),
-                "0.4.0".into(),
+                env!("CARGO_PKG_VERSION").into(),
                 "[]".into(),
             );
             if !cfg.ok {
                 return Err(cfg.error.unwrap_or_else(|| "init failed".into()));
             }
 
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + timeout;
             loop {
                 let due = collect_due_timers();
                 if !due.is_empty() {
@@ -1705,7 +1828,10 @@ pub fn run_conformance_script(script_path: &Path, work_dir: &Path) -> Result<Str
                             .to_string(ctx)
                             .map_err(|e| e.to_string())?
                             .to_std_string_escaped();
-                        return Ok(json);
+                        return Ok(ScriptRun {
+                            json,
+                            gaps: current_compat_gaps(),
+                        });
                     }
                 }
 

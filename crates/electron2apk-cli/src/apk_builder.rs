@@ -24,11 +24,14 @@ pub struct BuildOptions {
     pub install: bool,
     pub run: bool,
     pub device: Option<String>,
+    /// Repair workspace whose approved, hash-verified adapters are packaged.
+    pub adapters: Option<PathBuf>,
 }
 
 #[derive(Debug)]
 pub struct BuildReport {
     pub manifest: AppManifest,
+    pub adapters: Vec<String>,
     pub package_id: String,
     pub output_apk: PathBuf,
     pub apk_bytes: u64,
@@ -107,6 +110,16 @@ pub fn build_apk(tc: &Toolchain, opts: &BuildOptions) -> Result<BuildReport, Str
         .map_err(|e| format!("Failed staging Electron input: {e}"))?;
 
     let manifest = staged.manifest;
+
+    // Approved compatibility adapters (verified against their approved SHA-256)
+    let adapters = match opts.adapters {
+        Some(ref ws) => {
+            let (dir, specs) = crate::repair::approved_adapter_set(ws)?;
+            electron2apk_rt::install_adapters(&dir, &assets_app_dir)?;
+            specs
+        }
+        None => Vec::new(),
+    };
 
     let (runtime_so, specialized_features) = resolve_runtime_for_build(
         opts.runtime_so.as_deref(),
@@ -367,6 +380,7 @@ pub fn build_apk(tc: &Toolchain, opts: &BuildOptions) -> Result<BuildReport, Str
 
     Ok(BuildReport {
         manifest,
+        adapters,
         package_id,
         output_apk: opts.output.clone(),
         apk_bytes,

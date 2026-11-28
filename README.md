@@ -36,6 +36,17 @@ Instead of shipping ~180 MB of Chromium and ~80 MB of Node.js/V8 inside every AP
 5. **Native Android Storage Access Framework File Picker**:
    - `dialog.showOpenDialog` and `dialog.showSaveDialog` launch Android's `Intent.ACTION_OPEN_DOCUMENT` and `Intent.ACTION_CREATE_DOCUMENT`, mapping sandboxed mirrors in `filesDir/documents/` back to persistent SAF `content://` URIs with mandatory truncation (`ftruncate` + `fsync`) and end-to-end `EIO` write-failure propagation across `fs.writeFile` / `fsPromises.open` / `fs.rename` (verified on both growing and shrinking Draw.io saves).
 
+6. **Autonomous Compatibility Repair Engine (`electron2apk repair`)**:
+   - Missing APIs are captured with call signature, sanitized argument samples, Boa JS stack, requiring directory, and observed behavior (`__e2a_compat_gaps.json` v2 + `[CompatGapTrace]` logcat lines harvested by `repair pull`).
+   - `repair run` launches the app's main process on the host, generates candidate adapters (built-in recipes/shape synthesizer or any external generator such as a Kiro CLI wrapper), and runs **differential tests** of the same harness on desktop Node.js/Electron (real module) vs `android-rt` (candidate). Failures loop back to the generator, and passing sets are replayed against the workload.
+   - Adapters ship only after a static policy gate, passing tests, **explicit developer approval**, and SHA-256 re-verification at `build --adapters`. Kiro specs (`.kiro/specs/e2a-repair-*`) are written for each module. See [docs/REPAIR_ENGINE.md](docs/REPAIR_ENGINE.md).
+
+```bash
+./target/release/electron2apk repair run dist/myapp.asar --workspace e2a-repair --workload e2a-workload.json
+./target/release/electron2apk repair approve electron-store --workspace e2a-repair
+./target/release/electron2apk build dist/myapp.asar -o dist/myapp.apk --adapters e2a-repair
+```
+
 ---
 
 ## Fresh Checkout Build (Apple Silicon macOS → Android `arm64-v8a`)

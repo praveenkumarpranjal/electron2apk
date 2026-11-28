@@ -121,6 +121,16 @@ impl E2AModuleLoader {
         ))
     }
 
+    fn has_adapter(spec: &str, ctx: &mut Context) -> JsResult<bool> {
+        let probe = ctx.global_object().get(js_string!("__e2aHasAdapter"), ctx)?;
+        match probe.as_callable() {
+            Some(f) => Ok(f
+                .call(&JsValue::undefined(), &[js_string!(spec).into()], ctx)?
+                .to_boolean()),
+            None => Ok(false),
+        }
+    }
+
     fn wrap_value_as_synthetic(
         &self,
         val: JsValue,
@@ -184,6 +194,24 @@ impl E2AModuleLoader {
 
         let is_rel =
             spec_str.starts_with("./") || spec_str.starts_with("../") || spec_str.starts_with('/');
+
+        // Approved compatibility adapters override node_modules resolution for their exact
+        // specifier (the CJS require path performs the actual load and bookkeeping).
+        if !is_rel && Self::has_adapter(spec_str, ctx)? {
+            let cache_key = format!("adapter:{spec_str}");
+            if let Some(cached) = self.cache.borrow().get(&cache_key).cloned() {
+                return Ok(cached);
+            }
+            let req_val = ctx.global_object().get(js_string!("require"), ctx)?;
+            let req_fn = req_val
+                .as_callable()
+                .ok_or_else(|| JsNativeError::error().with_message("globalThis.require missing"))?;
+            let val = req_fn.call(&JsValue::undefined(), &[js_string!(spec_str).into()], ctx)?;
+            let module = self.wrap_value_as_synthetic(val, None, ctx)?;
+            self.cache.borrow_mut().insert(cache_key, module.clone());
+            return Ok(module);
+        }
+
         let ref_dir = referrer
             .path()
             .and_then(|p| p.parent())

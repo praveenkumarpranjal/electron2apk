@@ -132,6 +132,17 @@ fn find_sdk_root() -> Result<PathBuf, String> {
     )
 }
 
+/// Locate `adb` without requiring the full build toolchain (used by `repair pull`).
+pub fn find_adb() -> PathBuf {
+    if let Ok(root) = find_sdk_root() {
+        let p = root.join("platform-tools/adb");
+        if p.is_file() {
+            return p;
+        }
+    }
+    PathBuf::from("adb")
+}
+
 fn pick_highest_subdir(parent: &Path) -> Option<PathBuf> {
     let mut dirs: Vec<(String, PathBuf)> = fs::read_dir(parent)
         .ok()?

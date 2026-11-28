@@ -1129,30 +1129,157 @@ pub const JS_BOOTSTRAP: &str = r#"
     return subMod.exports;
   };
 
-  function makeMissingModuleStub(modName) {
-    __e2a.recordCompatGap(modName, '<import>');
-    const fnStub = function () {
-      __e2a.recordCompatGap(modName, '<call>');
+  // ---- Compatibility gap capture (feeds `electron2apk repair`) ----
+  // Arguments are sanitized into bounded JSON so call signatures can be replayed by the
+  // differential test harness: functions, bytes, non-finite numbers and class instances get
+  // `$`-tagged placeholders, strings are truncated, and depth/width are capped.
+  function __e2aSanitizeArg(v, depth) {
+    if (v === null) return null;
+    const t = typeof v;
+    if (t === 'undefined') return { $undefined: true };
+    if (t === 'string') return v.length > 512 ? v.slice(0, 512) : v;
+    if (t === 'boolean') return v;
+    if (t === 'number') return Number.isFinite(v) ? v : { $number: String(v) };
+    if (t === 'bigint') return { $bigint: String(v) };
+    if (t === 'symbol') return { $symbol: String(v.description || '') };
+    if (t === 'function') return { $function: String(v.name || '') };
+    if (v instanceof Uint8Array) {
+      let hex = '';
+      const n = Math.min(v.length, 256);
+      for (let i = 0; i < n; i++) hex += (v[i] < 16 ? '0' : '') + v[i].toString(16);
+      return { $bytes: hex };
+    }
+    if (depth >= 3) return { $object: (v.constructor && v.constructor.name) || 'Object' };
+    if (Array.isArray(v)) return v.slice(0, 16).map((x) => __e2aSanitizeArg(x, depth + 1));
+    const proto = Object.getPrototypeOf(v);
+    const out = {};
+    if (proto !== Object.prototype && proto !== null) {
+      out.$object = (v.constructor && v.constructor.name) || 'Object';
+    }
+    let n = 0;
+    for (const k of Object.keys(v)) {
+      if (n++ >= 16) break;
+      out[k] = __e2aSanitizeArg(v[k], depth + 1);
+    }
+    return out;
+  }
+
+  function __e2aRenderPath(segs) {
+    let s = '';
+    for (const seg of segs) {
+      if (seg.t === 'get') s = s ? s + '.' + seg.k : seg.k;
+      else if (seg.t === 'call') s = s + '()';
+      else if (seg.t === 'new') s = 'new ' + s + '()';
+    }
+    return s;
+  }
+
+  function __e2aSafeArgs(args) {
+    try {
+      return __e2aSanitizeArg(Array.from(args), 0);
+    } catch (_) {
+      return [{ $unserializable: true }];
+    }
+  }
+
+  function makeMissingModuleStub(modName, fromDir) {
+    const from = fromDir ? String(fromDir) : undefined;
+    const record = (symbol, kind, segs, args) => {
+      const detail = { kind, path: segs, from };
+      if (args !== undefined) detail.args = args;
+      try {
+        __e2a.recordCompatGap(modName, symbol, JSON.stringify(detail));
+      } catch (_) {
+        __e2a.recordCompatGap(modName, symbol);
+      }
+    };
+    // One proxy per distinct access path keeps identity stable (`m.a === m.a`) and bounds
+    // memory; call/construct results carry the first-seen arguments in their path.
+    const stubs = new Map();
+    const makeStub = (segs) => {
+      const label = __e2aRenderPath(segs);
+      if (stubs.has(label)) return stubs.get(label);
+      const target = function () {};
+      const handler = {
+        get: function __e2aStubGet(_t, prop) {
+          if (typeof prop === 'symbol') return stub;
+          const key = String(prop);
+          if (key === '__esModule') return false;
+          if (key === 'then') return undefined;
+          if (key === 'prototype') return target.prototype;
+          const next = segs.concat([{ t: 'get', k: key }]);
+          record(__e2aRenderPath(next), 'get', next);
+          return makeStub(next);
+        },
+        apply: function __e2aStubApply(_t, _this, args) {
+          const safe = __e2aSafeArgs(args);
+          const next = segs.concat([{ t: 'call', args: safe }]);
+          record(label + '()', 'call', segs, safe);
+          return makeStub(next);
+        },
+        construct: function __e2aStubConstruct(_t, args) {
+          const safe = __e2aSafeArgs(args);
+          const next = segs.concat([{ t: 'new', args: safe }]);
+          record('new ' + label + '()', 'construct', segs, safe);
+          return makeStub(next);
+        },
+        ownKeys: function __e2aStubOwnKeys() {
+          // `prototype` is non-configurable on the function target and must be reported.
+          return ['prototype'];
+        },
+      };
+      const stub = new Proxy(target, handler);
+      stubs.set(label, stub);
       return stub;
     };
-    const stub = new Proxy(fnStub, {
-      get: (_t, prop) => {
-        const key = String(prop);
-        if (key === '__esModule') return false;
-        if (key === 'then') return undefined;
-        __e2a.recordCompatGap(modName, key);
-        return stub;
-      },
-    });
-    return stub;
+    record('<import>', 'import', []);
+    return makeStub([]);
   }
+
+  // ---- Approved compatibility adapters (e2a-adapters/manifest.json) ----
+  // Adapters are CommonJS modules generated + differentially tested by `electron2apk repair`
+  // and approved by the developer. They take precedence over node_modules resolution for
+  // their exact specifier, but never over built-in runtime modules.
+  const adapterDir = pathMod.join(osInfo.appDir, 'e2a-adapters');
+  let adapterRegistry = {};
+  try {
+    const manifestPath = pathMod.join(adapterDir, 'manifest.json');
+    if (__e2a.exists(manifestPath)) {
+      const parsed = JSON.parse(__e2a.readFile(manifestPath));
+      adapterRegistry = (parsed && parsed.adapters) || {};
+    }
+  } catch (err) {
+    console.error('[e2a] failed reading adapter manifest:', String(err && (err.message || err)));
+    adapterRegistry = {};
+  }
+  globalThis.__e2aAdaptersLoaded = [];
+
+  function loadAdapter(key) {
+    if (!Object.prototype.hasOwnProperty.call(adapterRegistry, key)) return undefined;
+    const entry = adapterRegistry[key];
+    const file = entry && typeof entry.file === 'string' ? entry.file : '';
+    if (!file || file.includes('/') || file.includes('\\') || file.startsWith('.')) {
+      console.error('[e2a] rejected adapter with unsafe file name for', key);
+      return undefined;
+    }
+    const exportsVal = globalThis.__e2aLoadCjsFile(pathMod.join(adapterDir, file));
+    moduleCache[key] = exportsVal;
+    if (!globalThis.__e2aAdaptersLoaded.includes(key)) globalThis.__e2aAdaptersLoaded.push(key);
+    return exportsVal;
+  }
+  globalThis.__e2aHasAdapter = (key) =>
+    Object.prototype.hasOwnProperty.call(adapterRegistry, String(key));
 
   globalThis.__e2aMakeRequire = (baseDir) => {
     const localRequire = (id) => {
       const key = String(id);
-      if (moduleCache[key]) return moduleCache[key];
+      if (Object.prototype.hasOwnProperty.call(moduleCache, key)) return moduleCache[key];
 
       const isRel = key.startsWith('./') || key.startsWith('../') || key.startsWith('/');
+      if (!isRel) {
+        const adapted = loadAdapter(key);
+        if (adapted !== undefined) return adapted;
+      }
       const resolved = isRel
         ? pathMod.resolve(baseDir || osInfo.appDir, key)
         : pathMod.join(osInfo.appDir, 'node_modules', key);
@@ -1173,7 +1300,9 @@ pub const JS_BOOTSTRAP: &str = r#"
       }
 
       if (!isRel) {
-        return makeMissingModuleStub(key);
+        const stub = makeMissingModuleStub(key, baseDir);
+        moduleCache[key] = stub;
+        return stub;
       }
 
       throw new Error("Module not found in electron2apk Rust runtime: '" + key + "' (from " + baseDir + ")");

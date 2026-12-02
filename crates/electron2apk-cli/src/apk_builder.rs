@@ -24,12 +24,17 @@ pub struct BuildOptions {
     /// Repair workspace whose approved, hash-verified adapters are packaged.
     pub adapters: Option<PathBuf>,
     pub ipc_allow: Option<PathBuf>,
+    pub touch: crate::touch::Features,
+    pub telemetry: bool,
+    pub signing_keystore: Option<PathBuf>,
+    pub parity_report: Option<PathBuf>,
 }
 
 #[derive(Debug)]
 pub struct BuildReport {
     pub manifest: AppManifest,
     pub adapters: Vec<String>,
+    pub parity: Option<String>,
     pub package_id: String,
     pub output_apk: PathBuf,
     pub apk_bytes: u64,
@@ -87,6 +92,7 @@ fn collect_files_with_ext(dir: &Path, ext: &str) -> Vec<PathBuf> {
 
 pub fn build_apk(tc: &Toolchain, opts: &BuildOptions) -> Result<BuildReport, String> {
     let started = Instant::now();
+    let parity = opts.parity_report.as_deref().map(crate::parity::summary).transpose()?;
     let work = tempfile::Builder::new()
         .prefix("electron2apk-build-")
         .tempdir()
@@ -98,6 +104,19 @@ pub fn build_apk(tc: &Toolchain, opts: &BuildOptions) -> Result<BuildReport, Str
         .map_err(|e| format!("Failed staging Electron input: {e}"))?;
 
     let manifest = staged.manifest;
+    for name in ["e2a-touch.json", "e2a-touch.js", "e2a-telemetry.json"] {
+        if assets_app_dir.join(name).exists() {
+            return Err(format!("The input contains the reserved file {name}"));
+        }
+    }
+    if opts.touch.enabled() {
+        let features = serde_json::to_vec(&opts.touch).map_err(|e| e.to_string())?;
+        fs::write(assets_app_dir.join("e2a-touch.json"), features).map_err(|e| e.to_string())?;
+        fs::write(assets_app_dir.join("e2a-touch.js"), crate::touch::SCRIPT).map_err(|e| e.to_string())?;
+    }
+    if opts.telemetry {
+        fs::write(assets_app_dir.join("e2a-telemetry.json"), "true").map_err(|e| e.to_string())?;
+    }
     let policy_path = assets_app_dir.join(e2a_scan::IPC_POLICY_ASSET);
     if policy_path.exists() {
         return Err(format!("The input contains the reserved file {}", e2a_scan::IPC_POLICY_ASSET));
@@ -337,21 +356,33 @@ pub fn build_apk(tc: &Toolchain, opts: &BuildOptions) -> Result<BuildReport, Str
     let output_stage = tempfile::tempdir_in(output_dir)
         .map_err(|e| format!("Failed staging signed APK in {}: {e}", output_dir.display()))?;
     let signed_apk = output_stage.path().join("signed.apk");
-    let keystore = ensure_debug_keystore(tc)?;
+    let (keystore, store_pass, key_pass, alias) = if let Some(path) = &opts.signing_keystore {
+        if !path.is_file() {
+            return Err(format!("Keystore not found at {}", path.display()));
+        }
+        if std::env::var_os("ELECTRON2APK_KS_PASS").is_none() {
+            return Err("Set ELECTRON2APK_KS_PASS to unlock the supplied keystore".into());
+        }
+        let key_pass = if std::env::var_os("ELECTRON2APK_KEY_PASS").is_some() {
+            "env:ELECTRON2APK_KEY_PASS"
+        } else {
+            "env:ELECTRON2APK_KS_PASS"
+        };
+        (path.clone(), "env:ELECTRON2APK_KS_PASS", key_pass,
+            std::env::var("ELECTRON2APK_KEY_ALIAS").ok())
+    } else {
+        (ensure_debug_keystore(tc)?, "pass:android", "pass:android", Some("androiddebugkey".into()))
+    };
     let mut c_sign = tc.command(&tc.apksigner);
     c_sign
         .arg("sign")
         .arg("--ks")
         .arg(&keystore)
-        .args([
-            "--ks-pass",
-            "pass:android",
-            "--key-pass",
-            "pass:android",
-            "--ks-key-alias",
-            "androiddebugkey",
-        ])
-        .arg("--out")
+        .args(["--ks-pass", store_pass, "--key-pass", key_pass]);
+    if let Some(alias) = alias {
+        c_sign.arg("--ks-key-alias").arg(alias);
+    }
+    c_sign.arg("--out")
         .arg(&signed_apk)
         .arg(&aligned_apk);
     run_checked(c_sign, "apksigner sign")?;
@@ -404,6 +435,7 @@ pub fn build_apk(tc: &Toolchain, opts: &BuildOptions) -> Result<BuildReport, Str
     Ok(BuildReport {
         manifest,
         adapters,
+        parity,
         package_id,
         output_apk: opts.output.clone(),
         apk_bytes,

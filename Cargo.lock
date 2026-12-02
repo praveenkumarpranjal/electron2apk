@@ -23,6 +23,7 @@ dependencies = [
  "flate2",
  "jni",
  "libc",
+ "proptest",
  "serde",
  "serde_json",
  "sha2",
@@ -597,6 +598,9 @@ dependencies = [
  "asar-core",
  "clap",
  "e2a-scan",
+ "getrandom 0.4.3",
+ "proptest",
+ "qrcode",
  "serde",
  "serde_json",
  "sha2",
@@ -604,6 +608,13 @@ dependencies = [
  "thiserror 2.0.21",
  "walkdir",
  "zip",
+]
+
+[[package]]
+name = "electron2apk-mcp"
+version = "0.4.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -1603,6 +1614,12 @@ dependencies = [
  "tempfile",
  "unarray",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quick-error"

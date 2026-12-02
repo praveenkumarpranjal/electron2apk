@@ -1,8 +1,12 @@
 mod apk_builder;
+mod inspector;
+mod parity;
 mod repair;
 mod reports;
+mod ship;
 mod templates;
 mod toolchain;
+mod touch;
 
 use apk_builder::{build_apk, BuildOptions};
 use asar_core::{
@@ -50,6 +54,44 @@ enum Commands {
     Bloat {
         input: PathBuf,
         apk: PathBuf,
+    },
+    /// Compare seeded generated cases in Node.js and the Boa runtime
+    Parity {
+        #[arg(long, default_value_t = 2026)]
+        seed: u64,
+        #[arg(long, default_value_t = 32)]
+        cases: usize,
+        #[arg(long, default_value = "dist/parity")]
+        output: PathBuf,
+        /// Add the large-buffer boundary case
+        #[arg(long)]
+        large_buffer: bool,
+    },
+    /// Build a verified APK and offer it over a one-download LAN link
+    Ship {
+        input: PathBuf,
+        #[arg(long)]
+        keystore: Option<PathBuf>,
+        #[arg(long)]
+        touch: bool,
+        #[arg(long)]
+        adb: bool,
+        #[arg(short, long, default_value = "dist/ship.apk")]
+        output: PathBuf,
+        #[arg(long)]
+        bind: Option<std::net::IpAddr>,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        #[arg(long, default_value_t = 180)]
+        timeout: u64,
+    },
+    /// Inspect opt-in IPC and memory telemetry from Android logcat
+    Inspector {
+        #[arg(long)]
+        device: Option<String>,
+        /// Summarize a telemetry log file instead of attaching to a device
+        #[arg(long)]
+        replay: Option<PathBuf>,
     },
     /// Run differential conformance tests comparing host Node.js vs electron2apk (Rust + Boa)
     Conformance {
@@ -105,6 +147,18 @@ enum Commands {
         /// JSON file with reviewed exact invoke, send, or receive channel names
         #[arg(long, value_name = "JSON")]
         ipc_allow: Option<PathBuf>,
+        /// Add the opt-in touch overlay
+        #[arg(long)]
+        touch: bool,
+        /// Comma-separated selection of menus, shortcuts, gestures, and back
+        #[arg(long, requires = "touch")]
+        touch_features: Option<String>,
+        /// Enable structured IPC and memory telemetry for the inspector
+        #[arg(long)]
+        telemetry: bool,
+        /// Include a generated parity report summary in the build result
+        #[arg(long)]
+        parity_report: Option<PathBuf>,
     },
     /// Autonomous Compatibility Repair Engine: capture gaps, generate + differentially test adapters
     Repair {
@@ -497,6 +551,19 @@ fn main() {
             reports::autopsy(&input, format, output.as_deref())
         }
         Commands::Bloat { input, apk } => reports::bloat(&input, &apk),
+        Commands::Parity { seed, cases, output, large_buffer } => {
+            parity::run(seed, cases, &output, large_buffer)
+        }
+        Commands::Ship { input, keystore, touch: enable_touch, adb, output, bind, port, timeout } => {
+            ship::run(BuildOptions {
+                input, output, runtime_so: None, package_id: None, app_name: None,
+                mobile_adapt: true, specialize: false, install: adb, run: false,
+                device: None, adapters: None, ipc_allow: None,
+                touch: touch::Features::parse(enable_touch, None).unwrap_or_default(),
+                telemetry: false, signing_keystore: keystore, parity_report: None,
+            }, bind, port, timeout)
+        }
+        Commands::Inspector { device, replay } => inspector::run(device.as_deref(), replay.as_deref()),
         Commands::Conformance { suite, report } => cmd_conformance(&suite, &report),
         Commands::Repair { action } => cmd_repair(action),
         Commands::PackAsar { dir, output } => pack_asar(&dir, &output)
@@ -523,6 +590,10 @@ fn main() {
             device,
             adapters,
             ipc_allow,
+            touch,
+            touch_features,
+            telemetry,
+            parity_report,
         } => Toolchain::discover().and_then(|tc| {
             let report = build_apk(
                 &tc,
@@ -539,6 +610,10 @@ fn main() {
                     device,
                     adapters,
                     ipc_allow,
+                    touch: touch::Features::parse(touch, touch_features.as_deref())?,
+                    telemetry,
+                    signing_keystore: None,
+                    parity_report,
                 },
             )?;
             println!("Built Android APK successfully!");
@@ -562,6 +637,9 @@ fn main() {
                     report.adapters.len(),
                     report.adapters.join(", ")
                 );
+            }
+            if let Some(parity) = report.parity {
+                println!("  Parity       : {parity}");
             }
             println!("  Output APK   : {}", report.output_apk.display());
             println!(

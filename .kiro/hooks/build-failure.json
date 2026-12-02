@@ -1,0 +1,14 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "Review compiler, signing, installation and device failures",
+      "trigger": "PostToolUse",
+      "matcher": "^(execute_bash|execute_pwsh|mcp_electron2apk_build_apk|mcp_electron2apk_install_apk|mcp_electron2apk_read_logcat)$",
+      "action": {
+        "type": "agent",
+        "prompt": "Respond only to an observed failure of Cargo, aapt2, javac, d8, zipalign, apksigner, ADB installation, or an app crash. For an installation or device failure call electron2apk read_logcat with a finite line count unless this result is already redacted logcat. Use the actual exit status or crash evidence. Avoid recursive follow-up calls. Return the smallest proposed code or configuration diff and verification command for review. Leave the working tree untouched."
+      }
+    }
+  ]
+}

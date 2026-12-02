@@ -1,4 +1,6 @@
-use crate::{IpcResponse, WindowConfig};
+#[cfg(test)]
+use crate::IpcResponse;
+use crate::WindowConfig;
 use std::path::PathBuf;
 
 /// Pluggable JavaScript main-process engine abstraction.
@@ -15,6 +17,7 @@ pub trait JsMainEngine {
         allowed_capabilities_json: String,
     ) -> WindowConfig;
 
+    #[cfg(test)]
     fn invoke_ipc(&mut self, channel: String, args_json: String) -> IpcResponse;
     fn send_ipc(&mut self, channel: String, args_json: String);
     fn tick_timers(&mut self, expired_ids: Vec<u64>);

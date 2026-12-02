@@ -146,6 +146,13 @@ document.getElementById('btn-bench').onclick = async () => {
   await refreshTelemetry();
 };
 
+window.voltpad.onCommand((command) => {
+  const buttons = { 'new-note': 'btn-new', 'export-note': 'btn-export-saf' };
+  if (Object.prototype.hasOwnProperty.call(buttons, command)) {
+    document.getElementById(buttons[command]).click();
+  }
+});
+
 window.voltpad.onBooted((info) => {
   document.getElementById('engine-pill').textContent =
     'RUST + BOA · ' + String(info.arch || 'arm64').toUpperCase();

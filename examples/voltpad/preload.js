@@ -14,6 +14,7 @@ contextBridge.exposeInMainWorld('voltpad', {
   resizeTerminal: (cols, rows) => ipcRenderer.invoke('terminal:resize', cols, rows),
   onTerminalData: (cb) => ipcRenderer.on('terminal:data', (_evt, data) => cb(data)),
   onBooted: (cb) => ipcRenderer.on('runtime:booted', (_evt, data) => cb(data)),
+  onCommand: (cb) => ipcRenderer.on('ui:command', (_evt, command) => cb(command)),
   getNativeTelemetry: () =>
     window.__electron2apk ? window.__electron2apk.getTelemetry() : null,
   getTransportInfo: () =>

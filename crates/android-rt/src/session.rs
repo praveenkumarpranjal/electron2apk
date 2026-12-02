@@ -118,41 +118,19 @@ fn invoke_and_wait(
             error: Some(e),
         };
     }
-    let req_id = with_state(|s| {
-        let id = s.next_req_id;
-        s.next_req_id += 1;
-        id
-    });
-    let (tx, rx) = mpsc::channel();
-    with_state(|s| {
-        s.pending_ipc.insert(req_id, tx);
-    });
     let args_json = serde_json::to_string(args).unwrap_or_else(|_| "[]".into());
-    let call_js = format!(
-        "globalThis.__e2aInvoke({req_id}, {}, {});",
-        serde_json::to_string(channel).unwrap_or_else(|_| "\"\"".into()),
-        serde_json::to_string(&args_json).unwrap_or_else(|_| "\"[]\"".into()),
-    );
-    let Some(ref mut ctx) = engine.ctx else {
-        return StepOutcome {
-            label,
-            ok: false,
-            data: serde_json::Value::Null,
-            error: Some("Runtime not initialized".into()),
-        };
-    };
-    if let Err(e) = ctx.eval(Source::from_bytes(call_js.as_bytes())) {
-        with_state(|s| s.pending_ipc.remove(&req_id));
-        return StepOutcome {
-            label,
-            ok: false,
-            data: serde_json::Value::Null,
-            error: Some(format!("IPC eval error: {e}")),
-        };
-    }
-    ctx.run_jobs();
+    let (tx, rx) = mpsc::channel();
+    let id = engine.dispatch_invoke(channel, &args_json, tx, timeout);
+    wait_for_invoke(engine, label, id, rx, Instant::now() + timeout)
+}
 
-    let deadline = Instant::now() + timeout;
+fn wait_for_invoke(
+    engine: &mut BoaMainEngine,
+    label: String,
+    id: Option<u64>,
+    rx: mpsc::Receiver<IpcResponse>,
+    deadline: Instant,
+) -> StepOutcome {
     loop {
         if let Ok(resp) = rx.try_recv() {
             return StepOutcome {
@@ -163,15 +141,12 @@ fn invoke_and_wait(
             };
         }
         if Instant::now() >= deadline {
-            with_state(|s| s.pending_ipc.remove(&req_id));
+            if let Some(id) = id { with_state(|s| s.pending_ipc.remove(&id)); }
             return StepOutcome {
                 label,
                 ok: false,
                 data: serde_json::Value::Null,
-                error: Some(format!(
-                    "IPC handler for '{channel}' did not settle within {} ms",
-                    timeout.as_millis()
-                )),
+                error: Some("IPC handler timed out".into()),
             };
         }
         pump_for(engine, Duration::from_millis(5));
@@ -202,6 +177,29 @@ pub fn run_app_session(
     work_dir: &Path,
     adapters_dir: Option<&Path>,
     workload: &Workload,
+) -> Result<SessionReport, String> {
+    run_session(app_dir, main_script_rel, work_dir, adapters_dir, workload, false)
+}
+
+pub fn run_concurrent_invokes(
+    app_dir: &Path,
+    main_script_rel: &str,
+    work_dir: &Path,
+    workload: &Workload,
+) -> Result<SessionReport, String> {
+    if workload.steps.iter().any(|step| step.invoke.is_none()) {
+        return Err("Concurrent workload accepts invoke steps".into());
+    }
+    run_session(app_dir, main_script_rel, work_dir, None, workload, true)
+}
+
+fn run_session(
+    app_dir: &Path,
+    main_script_rel: &str,
+    work_dir: &Path,
+    adapters_dir: Option<&Path>,
+    workload: &Workload,
+    concurrent: bool,
 ) -> Result<SessionReport, String> {
     let app_dir = app_dir.to_path_buf();
     let work_dir = work_dir.to_path_buf();
@@ -241,7 +239,19 @@ pub fn run_app_session(
             let mut steps = Vec::new();
             if cfg.ok {
                 pump_for(&mut engine, Duration::from_millis(workload.settle_ms));
-                for step in &workload.steps {
+                if concurrent {
+                    let pending: Vec<_> = workload.steps.iter().map(|step| {
+                        let channel = step.invoke.as_deref().unwrap_or_default();
+                        let args = serde_json::to_string(&step.args).unwrap_or_else(|_| "[]".into());
+                        let (tx, rx) = mpsc::channel();
+                        let timeout = Duration::from_millis(step.timeout_ms.unwrap_or(5000));
+                        let id = engine.dispatch_invoke(channel, &args, tx, timeout);
+                        (format!("invoke {channel}"), id, rx, Instant::now() + timeout)
+                    }).collect();
+                    for (label, id, rx, deadline) in pending {
+                        steps.push(wait_for_invoke(&mut engine, label, id, rx, deadline));
+                    }
+                } else { for step in &workload.steps {
                     if let Some(ref ch) = step.invoke {
                         let timeout = Duration::from_millis(step.timeout_ms.unwrap_or(2000));
                         steps.push(invoke_and_wait(&mut engine, ch, &step.args, timeout));
@@ -259,7 +269,7 @@ pub fn run_app_session(
                     } else if let Some(ms) = step.wait_ms {
                         pump_for(&mut engine, Duration::from_millis(ms));
                     }
-                }
+                }}
             }
 
             Ok(SessionReport {

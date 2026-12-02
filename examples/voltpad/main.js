@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog } from 'electron';
+import { app, BrowserWindow, Menu, ipcMain, dialog } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -65,6 +65,24 @@ app.whenReady().then(() => {
   });
 
   mainWindow.loadFile(path.join(path.dirname(import.meta.filename), 'renderer/index.html'));
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    {
+      label: 'Notes',
+      submenu: [
+        {
+          id: 'new-note',
+          label: 'New note',
+          accelerator: 'CmdOrCtrl+N',
+          click: () => mainWindow.webContents.send('ui:command', 'new-note'),
+        },
+        {
+          id: 'export-note',
+          label: 'Export note',
+          click: () => mainWindow.webContents.send('ui:command', 'export-note'),
+        },
+      ],
+    },
+  ]));
   mainWindow.webContents.send('runtime:booted', {
     platform: os.platform(),
     arch: os.arch(),

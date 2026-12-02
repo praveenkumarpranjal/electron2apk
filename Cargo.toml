@@ -5,6 +5,7 @@ members = [
     "crates/e2a-scan",
     "crates/android-rt",
     "crates/electron2apk-cli",
+    "crates/electron2apk-mcp",
 ]
 
 [workspace.package]

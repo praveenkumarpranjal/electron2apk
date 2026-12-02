@@ -23,6 +23,7 @@ pub fn android_manifest(
 
     <application
         android:allowBackup="true"
+        android:enableOnBackInvokedCallback="false"
         android:hardwareAccelerated="true"
         android:icon="@mipmap/ic_launcher"
         android:label="{esc_name}"
@@ -739,9 +740,16 @@ public final class MainActivity extends Activity {{
     private WebView webView;
     private volatile WebMessagePort activeJsPort;
     private JSONObject ipcAllowList = new JSONObject();
+    private JSONObject touchFlags = new JSONObject();
+    private boolean inspectorEnabled = false;
+    private final java.util.LinkedHashMap<String, JSONObject> pendingTimings = new java.util.LinkedHashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong inspectorIds = new java.util.concurrent.atomic.AtomicLong();
+    private long lastMemorySample = 0;
     private volatile boolean portBoundForLoad = false;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService ipcExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService invokes = new java.util.concurrent.ThreadPoolExecutor(
+            4, 4, 0L, TimeUnit.MILLISECONDS, new java.util.concurrent.ArrayBlockingQueue<>(128));
     private volatile String resolvedEntryHtml = DEFAULT_ENTRY_HTML;
     private volatile String resolvedQuery = "";
     private volatile String resolvedPreload = DEFAULT_PRELOAD;
@@ -759,6 +767,11 @@ public final class MainActivity extends Activity {{
             if (activeJsPort != null && RustBridge.nativeHasRendererEvents()) {{
                 ipcExecutor.execute(MainActivity.this::drainRendererEventsToWebView);
             }}
+            long now = android.os.SystemClock.elapsedRealtime();
+            if (inspectorEnabled && now - lastMemorySample >= 2000) {{
+                lastMemorySample = now;
+                ipcExecutor.execute(MainActivity.this::recordMemory);
+            }}
             mainHandler.postDelayed(this, 50);
         }}
     }};
@@ -766,6 +779,11 @@ public final class MainActivity extends Activity {{
     @Override
     protected void onCreate(Bundle savedInstanceState) {{
         super.onCreate(savedInstanceState);
+        final Thread.UncaughtExceptionHandler previousCrashHandler = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {{
+            Log.e(TAG, "Project process crash: " + error.getClass().getSimpleName());
+            if (previousCrashHandler != null) previousCrashHandler.uncaughtException(thread, error);
+        }});
         NativeAdapters.init(this);
         NativeAdapters.setActivity(this);
         try {{
@@ -777,6 +795,12 @@ public final class MainActivity extends Activity {{
         }} catch (Exception e) {{
             Log.e(TAG, "IPC policy unavailable. App channels are denied.");
         }}
+        try {{
+            touchFlags = new JSONObject(new String(readAssetBytes("app/e2a-touch.json"), StandardCharsets.UTF_8));
+        }} catch (IOException | org.json.JSONException ignored) {{}}
+        try {{
+            inspectorEnabled = "true".equals(new String(readAssetBytes("app/e2a-telemetry.json"), StandardCharsets.UTF_8));
+        }} catch (IOException ignored) {{}}
 
         FrameLayout root = new FrameLayout(this);
         try {{
@@ -1034,30 +1058,49 @@ public final class MainActivity extends Activity {{
                 String kind = req.optString("type", "");
                 if ("invoke".equals(kind)) {{
                     int reqId = req.optInt("reqId", -1);
+                    if (reqId < 1) return;
                     String ch = req.optString("channel", "");
                     String argsJson = req.optString("args", "[]");
-                    String respJson = isAllowedAppChannel("invoke", ch)
-                            ? RustBridge.nativeInvokeIpc(ch, argsJson)
-                            : new JSONObject().put("ok", false).put("error", "IPC channel is not allowed").toString();
-
-                    JSONObject reply = new JSONObject();
-                    reply.put("type", "ipcResult");
-                    reply.put("reqId", reqId);
-                    reply.put("resp", respJson);
-                    final String payload = reply.toString();
-                    mainHandler.post(() -> {{
-                        if (replyPort != activeJsPort) return;
-                        try {{
-                            replyPort.postMessage(new WebMessage(payload));
-                        }} catch (Exception ignored) {{}}
-                    }});
-                    drainRendererEventsToWebView();
+                    if (!isAllowedAppChannel("invoke", ch)) {{
+                        postInvokeResult(replyPort, reqId, new JSONObject().put("ok", false)
+                                .put("error", "IPC channel is not allowed").toString());
+                        return;
+                    }}
+                    try {{
+                        invokes.execute(() -> {{
+                            if (replyPort != activeJsPort) return;
+                            String respJson = RustBridge.nativeInvokeIpc(ch, argsJson);
+                            if (inspectorEnabled) recordInvoke(replyPort, reqId, ch, argsJson, respJson);
+                            postInvokeResult(replyPort, reqId, respJson);
+                            ipcExecutor.execute(this::drainRendererEventsToWebView);
+                        }});
+                    }} catch (java.util.concurrent.RejectedExecutionException busy) {{
+                        postInvokeResult(replyPort, reqId, new JSONObject().put("ok", false)
+                                .put("error", "IPC invoke queue is busy").toString());
+                    }}
                 }} else if ("send".equals(kind)) {{
                     String ch = req.optString("channel", "");
                     if (!isAllowedAppChannel("send", ch)) return;
                     String argsJson = req.optString("args", "[]");
                     RustBridge.nativeSendIpc(ch, argsJson);
+                    recordEvent("send", "rendererToMain", ch, argsJson);
                     drainRendererEventsToWebView();
+                }} else if ("touchSelect".equals(kind) && hasTouchMenu()) {{
+                    String id = req.optString("id", "");
+                    if (id.length() <= 96 && id.matches("item-[0-9]+-[a-z0-9-]+")) {{
+                        RustBridge.nativeSendIpc("__e2a:touch-select", new JSONArray().put(id).toString());
+                        drainRendererEventsToWebView();
+                    }}
+                }} else if ("e2a.haptic".equals(kind) && touchFlags.optBoolean("gestures")) {{
+                    mainHandler.post(() -> {{
+                        if (replyPort == activeJsPort && isResumed) {{
+                            webView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+                        }}
+                    }});
+                }} else if ("touchExit".equals(kind) && touchFlags.optBoolean("back")) {{
+                    mainHandler.post(() -> {{ if (replyPort == activeJsPort && isResumed) finish(); }});
+                }} else if ("ipcTiming".equals(kind) && inspectorEnabled) {{
+                    flushTiming(timingId(replyPort, req.optInt("reqId", -1)), req.optLong("roundTripUs", -1));
                 }} else if ("telemetry".equals(kind)) {{
                     int reqId = req.optInt("reqId", -1);
                     String snap = RustBridge.nativeGetTelemetry();
@@ -1077,6 +1120,86 @@ public final class MainActivity extends Activity {{
                 Log.w(TAG, "Failed handling WebMessageChannel payload", e);
             }}
         }});
+    }}
+
+    private void postPacket(WebMessagePort target, JSONObject packet) {{
+        final String message = packet.toString();
+        mainHandler.post(() -> {{
+            if (target != activeJsPort) return;
+            try {{ target.postMessage(new WebMessage(message)); }} catch (IllegalStateException ignored) {{}}
+        }});
+    }}
+
+    private void postInvokeResult(WebMessagePort target, int id, String response) {{
+        try {{
+            postPacket(target, new JSONObject().put("type", "ipcResult").put("reqId", id).put("resp", response));
+        }} catch (org.json.JSONException ignored) {{}}
+    }}
+
+    private boolean hasTouchMenu() {{
+        return touchFlags.optBoolean("menus") || touchFlags.optBoolean("shortcuts");
+    }}
+
+    private static String timingId(WebMessagePort port, int id) {{
+        return System.identityHashCode(port) + "-" + id;
+    }}
+
+    private void recordInvoke(WebMessagePort port, int reqId, String channel, String args, String response) {{
+        try {{
+            JSONObject result = new JSONObject(response);
+            String id = timingId(port, reqId);
+            JSONObject record = new JSONObject().put("type", "ipc").put("id", id)
+                    .put("channel", channel).put("direction", "rendererToMain").put("operation", "invoke")
+                    .put("payloadBytes", args.getBytes(StandardCharsets.UTF_8).length)
+                    .put("ok", result.optBoolean("ok"))
+                    .put("handlerUs", result.optLong("durationUs"));
+            synchronized (pendingTimings) {{
+                pendingTimings.put(id, record);
+                if (pendingTimings.size() > 128) {{
+                    String first = pendingTimings.keySet().iterator().next();
+                    Log.i("E2aInspector", pendingTimings.remove(first).toString());
+                }}
+            }}
+        }} catch (org.json.JSONException ignored) {{}}
+    }}
+
+    private void flushTiming(String id, long rendererUs) {{
+        synchronized (pendingTimings) {{
+            JSONObject entry = pendingTimings.remove(id);
+            if (entry == null) return;
+            try {{
+                if (rendererUs >= 0) entry.put("roundTripUs", rendererUs);
+                Log.i("E2aInspector", entry.toString());
+            }} catch (org.json.JSONException ignored) {{}}
+        }}
+    }}
+
+    private void recordEvent(String operation, String direction, String channel, String args) {{
+        if (!inspectorEnabled) return;
+        try {{
+            JSONObject record = new JSONObject().put("type", "ipc")
+                    .put("id", "event-" + inspectorIds.incrementAndGet()).put("channel", channel)
+                    .put("direction", direction).put("operation", operation)
+                    .put("payloadBytes", args.getBytes(StandardCharsets.UTF_8).length).put("ok", true);
+            Log.i("E2aInspector", record.toString());
+        }} catch (org.json.JSONException ignored) {{}}
+    }}
+
+    private void recordMemory() {{
+        synchronized (pendingTimings) {{
+            for (JSONObject record : pendingTimings.values()) Log.i("E2aInspector", record.toString());
+            pendingTimings.clear();
+        }}
+        try {{
+            android.os.Debug.MemoryInfo memory = new android.os.Debug.MemoryInfo();
+            android.os.Debug.getMemoryInfo(memory);
+            JSONObject snapshot = new JSONObject(RustBridge.nativeGetTelemetry());
+            JSONObject record = new JSONObject().put("type", "memory").put("appPssKb", memory.getTotalPss());
+            if (!snapshot.isNull("runtimeHeapBytes")) {{
+                record.put("runtimeHeapBytes", snapshot.getLong("runtimeHeapBytes"));
+            }}
+            Log.i("E2aInspector", record.toString());
+        }} catch (org.json.JSONException ignored) {{}}
     }}
 
     public Uri awaitOpenDocument(String mimeType) {{
@@ -1156,10 +1279,19 @@ public final class MainActivity extends Activity {{
         NativeAdapters.clearActivity(this);
         super.onDestroy();
         ipcExecutor.shutdownNow();
+        invokes.shutdownNow();
     }}
 
     @Override
     public void onBackPressed() {{
+        WebMessagePort port = activeJsPort;
+        if (port != null && touchFlags.optBoolean("back")) {{
+            try {{
+                postPacket(port, new JSONObject().put("type", "touchBack")
+                        .put("canGoBack", webView.canGoBack()));
+            }} catch (org.json.JSONException ignored) {{}}
+            return;
+        }}
         if (webView != null && webView.canGoBack()) {{
             webView.goBack();
         }} else {{
@@ -1293,7 +1425,15 @@ public final class MainActivity extends Activity {{
             }}
         }}
 
-        String mobileHook = MOBILE_ADAPT ? (
+        String touchHook = "";
+        if (touchFlags.length() != 0) {{
+            try {{
+                touchHook = new String(readAssetBytes("app/e2a-touch.js"), StandardCharsets.UTF_8)
+                        + "\n  const touchOverlay = installE2aTouch(" + touchFlags.toString() + ", sendOverPort);\n";
+            }} catch (IOException ignored) {{}}
+        }}
+        if (touchHook.isEmpty()) touchHook = "  const touchOverlay = null;\n";
+        String mobileHook = MOBILE_ADAPT && !touchFlags.optBoolean("gestures") ? (
             "  window.addEventListener('DOMContentLoaded', () => {{\n" +
             "    let lpTimer = null; let sx = 0; let sy = 0;\n" +
             "    document.addEventListener('touchstart', (e) => {{\n" +
@@ -1321,6 +1461,7 @@ public final class MainActivity extends Activity {{
             "  if (window.__e2aBootstrapped) return;\n" +
             "  window.__e2aBootstrapped = true;\n" +
             "  let port = null;\n" +
+            "  const inspectorEnabled = " + inspectorEnabled + ";\n" +
             "  const outbox = [];\n" +
             "  const pending = new Map();\n" +
             "  const telemetryPending = new Map();\n" +
@@ -1332,6 +1473,7 @@ public final class MainActivity extends Activity {{
             "    if (port) port.postMessage(msg);\n" +
             "    else outbox.push(msg);\n" +
             "  }}\n" +
+            touchHook +
             "  function onPortMessage(ev) {{\n" +
             "    let pkt;\n" +
             "    try {{ pkt = JSON.parse(ev.data); }} catch (_) {{ return; }}\n" +
@@ -1339,6 +1481,7 @@ public final class MainActivity extends Activity {{
             "      const entry = pending.get(pkt.reqId);\n" +
             "      if (!entry) return;\n" +
             "      pending.delete(pkt.reqId);\n" +
+            "      if (inspectorEnabled) sendOverPort({{type:'ipcTiming', reqId:pkt.reqId, roundTripUs:Math.round((performance.now()-entry.started)*1000)}});\n" +
             "      try {{\n" +
             "        const resp = JSON.parse(pkt.resp);\n" +
             "        if (resp.ok) entry.resolve(resp.data);\n" +
@@ -1350,6 +1493,8 @@ public final class MainActivity extends Activity {{
             "      let args = [];\n" +
             "      try {{ args = JSON.parse(pkt.args || '[]'); }} catch (_) {{}}\n" +
             "      for (const fn of list) fn({{}}, ...args);\n" +
+            "    }} else if (pkt.type === 'touchMenu' || pkt.type === 'touchBack') {{\n" +
+            "      if (touchOverlay) touchOverlay(pkt);\n" +
             "    }} else if (pkt.type === 'telemetryResult') {{\n" +
             "      try {{ lastTelemetry = JSON.parse(pkt.data); }} catch (_) {{}}\n" +
             "      const fn = telemetryPending.get(pkt.reqId);\n" +
@@ -1372,7 +1517,7 @@ public final class MainActivity extends Activity {{
             "  const ipcRenderer = Object.freeze({{\n" +
             "    invoke: (channel, ...args) => new Promise((resolve, reject) => {{\n" +
             "      const id = nextReq++;\n" +
-            "      pending.set(id, {{ resolve, reject }});\n" +
+            "      pending.set(id, {{ resolve, reject, started: inspectorEnabled ? performance.now() : 0 }});\n" +
             "      sendOverPort({{ type: 'invoke', reqId: id, channel: String(channel), args: JSON.stringify(args) }});\n" +
             "    }}),\n" +
             "    send: (channel, ...args) => sendOverPort({{ type: 'send', channel: String(channel), args: JSON.stringify(args) }}),\n" +
@@ -1439,6 +1584,10 @@ public final class MainActivity extends Activity {{
                 JSONObject ev = arr.getJSONObject(i);
                 String ch = ev.optString("channel", "");
                 String argsStr = ev.opt("args") != null ? ev.get("args").toString() : "[]";
+                if ("__e2a:touch-menu".equals(ch) && hasTouchMenu()) {{
+                    postPacket(port, new JSONObject().put("type", "touchMenu").put("args", new JSONArray(argsStr)));
+                    continue;
+                }}
                 if ("__e2a:openExternal".equals(ch)) {{
                     JSONArray a = new JSONArray(argsStr);
                     Uri uri = Uri.parse(a.optString(0, ""));
@@ -1455,6 +1604,7 @@ public final class MainActivity extends Activity {{
                     continue;
                 }}
                 if (!isAllowedAppChannel("receive", ch)) continue;
+                recordEvent("emit", "mainToRenderer", ch, argsStr);
                 JSONObject pkt = new JSONObject();
                 pkt.put("type", "ipcEvent");
                 pkt.put("channel", ch);

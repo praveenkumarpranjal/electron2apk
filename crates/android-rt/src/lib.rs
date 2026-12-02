@@ -3,10 +3,13 @@ mod bootstrap;
 mod engine;
 pub mod gaps;
 mod ipc_policy;
+#[cfg(target_os = "android")]
+mod memory;
 mod module_loader;
 #[cfg(all(feature = "pty", unix))]
 mod pty;
 pub mod session;
+mod touch;
 
 pub use gaps::{CompatGap, GapEvent};
 
@@ -88,6 +91,8 @@ pub struct TelemetrySnapshot {
     pub last_ipc_us: u64,
     pub total_ipc_us: u64,
     pub compat_gaps_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_heap_bytes: Option<u64>,
 }
 
 enum RuntimeCmd {
@@ -150,9 +155,10 @@ struct WorkerState {
     app_version: String,
     allowed_caps: HashSet<String>,
     ipc_policy: Option<ipc_policy::IpcPolicy>,
+    touch: touch::Features,
     window_cfg: WindowConfig,
     clipboard_text: String,
-    pending_ipc: HashMap<u64, mpsc::Sender<IpcResponse>>,
+    pending_ipc: HashMap<u64, PendingInvoke>,
     timers: Vec<TimerEntry>,
     compat_gaps: Vec<CompatGap>,
     compat_gaps_counter: Option<Arc<AtomicU64>>,
@@ -162,6 +168,19 @@ struct WorkerState {
     cmd_tx: mpsc::Sender<RuntimeCmd>,
     next_req_id: u64,
     uuid_seq: u64,
+}
+
+struct PendingInvoke {
+    reply: mpsc::Sender<IpcResponse>,
+    started: Instant,
+    deadline: Instant,
+}
+
+// The Android picker may wait for the user for up to 180 seconds.
+const IPC_HANDLER_TIMEOUT: Duration = Duration::from_secs(185);
+
+fn ipc_failure(error: impl Into<String>) -> IpcResponse {
+    IpcResponse { ok: false, data: serde_json::Value::Null, error: Some(error.into()), duration_us: 0 }
 }
 
 thread_local! {
@@ -313,19 +332,40 @@ fn resolve_sandbox_path(state: &WorkerState, input: &str) -> Result<PathBuf, Str
         &state.user_data_dir,
         &state.docs_dir,
     ];
-    if allowed_roots.iter().any(|root| resolved.starts_with(root))
-        || state
-            .extra_allowed_roots
-            .iter()
-            .any(|root| resolved.starts_with(root))
-    {
-        Ok(resolved)
-    } else {
-        Err(format!(
-            "Sandbox violation: path '{}' is outside app storage",
-            resolved.display()
-        ))
+    let allowed = |path: &Path| {
+        allowed_roots.iter().copied().chain(&state.extra_allowed_roots)
+            .any(|root| path.starts_with(root))
+    };
+    if !allowed(&resolved) {
+        return Err("EACCES: path is outside app storage".into());
     }
+    for ancestor in resolved.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                let canonical = ancestor.canonicalize().map_err(|e| fs_error(&e))?;
+                if !allowed(&normalize_path(&canonical)) {
+                    return Err("EACCES: canonical path is outside app storage".into());
+                }
+                return Ok(resolved);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(fs_error(&e)),
+        }
+    }
+    Err("EACCES: path has no accessible ancestor".into())
+}
+
+fn fs_error(error: &std::io::Error) -> String {
+    use std::io::ErrorKind::*;
+    let code = match error.kind() {
+        NotFound => "ENOENT",
+        AlreadyExists => "EEXIST",
+        NotADirectory => "ENOTDIR",
+        IsADirectory => "EISDIR",
+        PermissionDenied => "EACCES",
+        _ => "EIO",
+    };
+    format!("{code}: {error}")
 }
 
 fn js_err(msg: impl Into<String>) -> boa_engine::JsError {
@@ -355,13 +395,10 @@ fn host_read_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
 fn host_read_file_b64(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let path_str = arg_str(args, 0, ctx)?;
     let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
-    let bytes = fs::read(&path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            js_err(format!("ENOENT: no such file or directory, open '{}'", path.display()))
-        } else {
-            js_err(format!("IO error reading {}: {e}", path.display()))
-        }
-    })?;
+    if path.is_dir() {
+        return Err(js_err("EISDIR: cannot read directory as a file"));
+    }
+    let bytes = fs::read(&path).map_err(|error| js_err(fs_error(&error)))?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok(JsValue::from(js_string!(b64)))
 }
@@ -496,7 +533,9 @@ fn host_readdir(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<Js
 fn host_mkdir(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let path_str = arg_str(args, 0, ctx)?;
     let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
-    fs::create_dir_all(&path).map_err(|e| js_err(e.to_string()))?;
+    let recursive = args.get_or_undefined(1).to_boolean();
+    let result = if recursive { fs::create_dir_all(&path) } else { fs::create_dir(&path) };
+    result.map_err(|error| js_err(fs_error(&error)))?;
     Ok(JsValue::from(true))
 }
 
@@ -572,6 +611,13 @@ fn host_sha256(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
     let digest = hasher.finalize();
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     Ok(JsValue::from(js_string!(hex)))
+}
+
+fn host_sha256_bytes(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let encoded = arg_str(args, 0, ctx)?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)
+        .map_err(|error| js_err(error.to_string()))?;
+    Ok(JsValue::from(js_string!(format!("{:x}", Sha256::digest(bytes)))))
 }
 
 fn host_random_uuid(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
@@ -673,6 +719,7 @@ fn host_os_info(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<
 
     let info = serde_json::json!({
         "platform": "android",
+        "touch": with_state(|s| s.touch),
         "windowsHost": cfg!(windows),
         "arch": "arm64",
         "release": release,
@@ -781,7 +828,10 @@ fn host_push_renderer_event(
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let channel = arg_str(args, 0, ctx)?;
-    if channel != "__e2a:openExternal" && !allow_app_ipc(&channel, ipc_policy::Direction::Receive) {
+    let private_touch = channel == "__e2a:touch-menu"
+        && with_state(|s| s.touch.menus_or_shortcuts());
+    if channel != "__e2a:openExternal" && !private_touch
+        && !allow_app_ipc(&channel, ipc_policy::Direction::Receive) {
         return Ok(JsValue::from(false));
     }
     let args_json = arg_str(args, 1, ctx)?;
@@ -805,8 +855,8 @@ fn host_set_ipc_result(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
     let payload_str = arg_str(args, 2, ctx)?;
 
     let tx_opt = with_state(|s| s.pending_ipc.remove(&req_id));
-    if let Some(tx) = tx_opt {
-        let resp = if ok {
+    if let Some(pending) = tx_opt {
+        let mut resp = if ok {
             let data = serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::Null);
             IpcResponse {
                 ok: true,
@@ -822,7 +872,8 @@ fn host_set_ipc_result(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
                 duration_us: 0,
             }
         };
-        let _ = tx.send(resp);
+        resp.duration_us = pending.started.elapsed().as_micros() as u64;
+        let _ = pending.reply.send(resp);
     }
     Ok(JsValue::from(true))
 }
@@ -1237,8 +1288,14 @@ fn host_pty_kill(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult
     Err(pty_unavailable())
 }
 
+fn host_accelerator(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let text = arg_str(args, 0, ctx)?;
+    Ok(touch::accelerator(&text).map_or(JsValue::null(), |value| js_string!(value).into()))
+}
+
 fn register_host_bindings(ctx: &mut Context) -> JsResult<()> {
     let e2a = ObjectInitializer::new(ctx)
+        .function(NativeFunction::from_fn_ptr(host_accelerator), js_string!("accelerator"), 1)
         .function(NativeFunction::from_fn_ptr(host_read_file), js_string!("readFile"), 1)
         .function(NativeFunction::from_fn_ptr(host_read_file_b64), js_string!("readFileB64"), 1)
         .function(NativeFunction::from_fn_ptr(host_write_file), js_string!("writeFile"), 2)
@@ -1249,11 +1306,12 @@ fn register_host_bindings(ctx: &mut Context) -> JsResult<()> {
         .function(NativeFunction::from_fn_ptr(host_exists), js_string!("exists"), 1)
         .function(NativeFunction::from_fn_ptr(host_realpath), js_string!("realpath"), 1)
         .function(NativeFunction::from_fn_ptr(host_readdir), js_string!("readdir"), 1)
-        .function(NativeFunction::from_fn_ptr(host_mkdir), js_string!("mkdir"), 1)
+        .function(NativeFunction::from_fn_ptr(host_mkdir), js_string!("mkdir"), 2)
         .function(NativeFunction::from_fn_ptr(host_unlink), js_string!("unlink"), 1)
         .function(NativeFunction::from_fn_ptr(host_stat), js_string!("stat"), 1)
         .function(NativeFunction::from_fn_ptr(host_access), js_string!("access"), 1)
         .function(NativeFunction::from_fn_ptr(host_sha256), js_string!("sha256"), 1)
+        .function(NativeFunction::from_fn_ptr(host_sha256_bytes), js_string!("sha256Bytes"), 1)
         .function(NativeFunction::from_fn_ptr(host_random_uuid), js_string!("randomUuid"), 0)
         .function(NativeFunction::from_fn_ptr(host_os_info), js_string!("osInfo"), 0)
         .function(NativeFunction::from_fn_ptr(host_set_window_config), js_string!("setWindowConfig"), 1)
@@ -1305,6 +1363,40 @@ pub struct BoaMainEngine {
 }
 
 impl BoaMainEngine {
+    fn dispatch_invoke(
+        &mut self,
+        channel: &str,
+        args_json: &str,
+        reply: mpsc::Sender<IpcResponse>,
+        timeout: Duration,
+    ) -> Option<u64> {
+        if !allow_app_ipc(channel, ipc_policy::Direction::Invoke) {
+            let _ = reply.send(ipc_failure("IPC channel is not allowed"));
+            return None;
+        }
+        let Some(context) = self.ctx.as_mut() else {
+            let _ = reply.send(ipc_failure("Runtime not initialized"));
+            return None;
+        };
+        let started = Instant::now();
+        let id = with_state(|state| {
+            let id = state.next_req_id;
+            state.next_req_id += 1;
+            state.pending_ipc.insert(id, PendingInvoke { reply, started, deadline: started + timeout });
+            id
+        });
+        let channel = serde_json::Value::String(channel.into());
+        let args = serde_json::Value::String(args_json.into());
+        let script = format!("globalThis.__e2aInvoke({id}, {channel}, {args});");
+        if let Err(error) = context.eval(Source::from_bytes(script.as_bytes())) {
+            if let Some(pending) = with_state(|state| state.pending_ipc.remove(&id)) {
+                let _ = pending.reply.send(ipc_failure(format!("IPC eval error: {error}")));
+            }
+            return None;
+        }
+        context.run_jobs();
+        Some(id)
+    }
     pub fn new() -> Self {
         Self { ctx: None }
     }
@@ -1366,6 +1458,7 @@ impl JsMainEngine for BoaMainEngine {
             s.app_version = app_version;
             s.allowed_caps = allowed_caps;
             s.ipc_policy = ipc_policy::load(&app_dir);
+            s.touch = touch::Features::load(&app_dir);
             s.window_cfg = init_cfg;
             s.timers.clear();
             s.compat_gaps.clear();
@@ -1460,70 +1553,21 @@ impl JsMainEngine for BoaMainEngine {
         cfg
     }
 
+    #[cfg(test)]
     fn invoke_ipc(&mut self, channel: String, args_json: String) -> IpcResponse {
-        if !allow_app_ipc(&channel, ipc_policy::Direction::Invoke) {
-            return IpcResponse {
-                ok: false,
-                data: serde_json::Value::Null,
-                error: Some("IPC channel is not allowed".into()),
-                duration_us: 0,
-            };
-        }
-        let Some(ref mut ctx) = self.ctx else {
-            return IpcResponse {
-                ok: false,
-                data: serde_json::Value::Null,
-                error: Some("Runtime not initialized".into()),
-                duration_us: 0,
-            };
-        };
-
-        let req_id = with_state(|s| {
-            let id = s.next_req_id;
-            s.next_req_id += 1;
-            id
-        });
-        let (res_tx, res_rx) = mpsc::channel();
-        with_state(|s| {
-            s.pending_ipc.insert(req_id, res_tx);
-        });
-
-        let call_js = format!(
-            "globalThis.__e2aInvoke({req_id}, {}, {});",
-            serde_json::to_string(&channel).unwrap_or_else(|_| "\"\"".into()),
-            serde_json::to_string(&args_json).unwrap_or_else(|_| "\"[]\"".into()),
-        );
-
-        if let Err(e) = ctx.eval(Source::from_bytes(call_js.as_bytes())) {
-            with_state(|s| s.pending_ipc.remove(&req_id));
-            return IpcResponse {
-                ok: false,
-                data: serde_json::Value::Null,
-                error: Some(format!("IPC eval error: {e}")),
-                duration_us: 0,
-            };
-        }
-
-        ctx.run_jobs();
-
-        match res_rx.try_recv() {
-            Ok(r) => r,
-            Err(_) => {
-                with_state(|s| s.pending_ipc.remove(&req_id));
-                IpcResponse {
-                    ok: false,
-                    data: serde_json::Value::Null,
-                    error: Some(format!(
-                        "IPC handler for '{channel}' did not settle synchronously in microtask queue"
-                    )),
-                    duration_us: 0,
-                }
-            }
-        }
+        let (reply, result) = mpsc::channel();
+        let id = self.dispatch_invoke(&channel, &args_json, reply, Duration::from_secs(1));
+        result.try_recv().unwrap_or_else(|_| {
+            if let Some(id) = id { with_state(|state| state.pending_ipc.remove(&id)); }
+            ipc_failure("IPC handler has not settled")
+        })
     }
 
     fn send_ipc(&mut self, channel: String, args_json: String) {
-        if channel != "__e2a:did-finish-load" && !allow_app_ipc(&channel, ipc_policy::Direction::Send) {
+        let private_touch = channel == "__e2a:touch-select"
+            && with_state(|s| s.touch.menus_or_shortcuts());
+        if channel != "__e2a:did-finish-load" && !private_touch
+            && !allow_app_ipc(&channel, ipc_policy::Direction::Send) {
             return;
         }
         if let Some(ref mut ctx) = self.ctx {
@@ -1634,6 +1678,7 @@ fn run_worker_loop(
             app_version: String::new(),
             allowed_caps: HashSet::new(),
             ipc_policy: None,
+            touch: touch::Features::default(),
             window_cfg: WindowConfig {
                 ok: false,
                 title: String::new(),
@@ -1666,7 +1711,17 @@ fn run_worker_loop(
             engine.tick_timers(due);
         }
 
-        let cmd_opt = match next_timer_timeout() {
+        let ipc_timeout = with_state(|state| {
+            let now = Instant::now();
+            state.pending_ipc.retain(|_, pending| {
+                if pending.deadline > now { return true; }
+                let _ = pending.reply.send(ipc_failure("IPC handler timed out"));
+                false
+            });
+            state.pending_ipc.values().map(|pending| pending.deadline.saturating_duration_since(now)).min()
+        });
+        let wait = next_timer_timeout().into_iter().chain(ipc_timeout).min();
+        let cmd_opt = match wait {
             Some(wait) => match cmd_rx.recv_timeout(wait) {
                 Ok(c) => Some(c),
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -1706,8 +1761,7 @@ fn run_worker_loop(
                 args_json,
                 reply,
             } => {
-                let resp = engine.invoke_ipc(channel, args_json);
-                let _ = reply.send(resp);
+                engine.dispatch_invoke(&channel, &args_json, reply, IPC_HANDLER_TIMEOUT);
             }
             RuntimeCmd::SendIpc { channel, args_json } => {
                 engine.send_ipc(channel, args_json);
@@ -1740,6 +1794,7 @@ fn install_isolated_worker_state(files_dir: &Path, cache_dir: &Path, app_dir: &P
             app_version: env!("CARGO_PKG_VERSION").into(),
             allowed_caps: HashSet::new(),
             ipc_policy: None,
+            touch: touch::Features::default(),
             window_cfg: WindowConfig {
                 ok: true,
                 title: app_name.to_string(),
@@ -1974,14 +2029,13 @@ pub fn runtime_invoke_ipc(channel: String, args_json: String) -> IpcResponse {
         args_json,
         reply: tx,
     });
-    let mut resp = rx.recv().unwrap_or_else(|e| IpcResponse {
+    let resp = rx.recv_timeout(IPC_HANDLER_TIMEOUT + Duration::from_secs(5)).unwrap_or_else(|e| IpcResponse {
         ok: false,
         data: serde_json::Value::Null,
         error: Some(format!("IPC channel error: {e}")),
         duration_us: 0,
     });
     let elapsed_us = started.elapsed().as_micros().max(1) as u64;
-    resp.duration_us = elapsed_us;
     bridge.ipc_count.fetch_add(1, Ordering::Relaxed);
     bridge.total_ipc_us.fetch_add(elapsed_us, Ordering::Relaxed);
     bridge.last_ipc_us.store(elapsed_us, Ordering::Relaxed);
@@ -2018,6 +2072,10 @@ pub fn runtime_get_telemetry() -> TelemetrySnapshot {
     let last = bridge.last_ipc_us.load(Ordering::Relaxed);
     let avg = if count > 0 { total / count } else { 0 };
     TelemetrySnapshot {
+        #[cfg(target_os = "android")]
+        runtime_heap_bytes: Some(memory::allocated_bytes()),
+        #[cfg(not(target_os = "android"))]
+        runtime_heap_bytes: None,
         engine: "Rust + Boa TC39 ESM (WebMessageChannel)".into(),
         vm_rss_kb: rss_kb,
         threads,

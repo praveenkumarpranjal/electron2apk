@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "electron2apk": {
+      "command": "cargo",
+      "args": ["run", "--quiet", "--locked", "-p", "electron2apk-mcp", "--"],
+      "disabled": false,
+      "autoApprove": []
+    }
+  }
+}

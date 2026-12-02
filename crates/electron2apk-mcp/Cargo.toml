@@ -1,0 +1,9 @@
+[package]
+name = "electron2apk-mcp"
+description = "Workspace-restricted stdio tools for electron2apk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = "1"

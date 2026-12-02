@@ -38,6 +38,10 @@ flowchart LR
 - **Origin-Restricted `WebMessageChannel`:** On page load for `https://appassets.electron2apk.local/`, `MainActivity` creates a `WebMessageChannel` and posts `channel[1]` with `targetOrigin = https://appassets.electron2apk.local` alongside a per-launch handshake secret. The isolated preload script accepts the port only when `ev.source === null`, strips the event (`stopImmediatePropagation()`), and flushes queued early IPC calls into the private closure port.
 - **Response Hardening:** `shouldInterceptRequest` attaches `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: SAMEORIGIN`, and `Content-Security-Policy` (`form-action 'none'; object-src 'none'; base-uri 'self'`) on HTML documents.
 - **IPC & Storage Validation:** `android-rt` validates IPC channel names (`1..=256` bytes, no control characters), enforces `--specialize` capability policies, and confines `fs` operations to internal app storage directories (`filesDir`, `cacheDir`, `appDir`, `userData`, `documents`).
+- **Packaged IPC policy:** `e2a-scan` crawls local JavaScript from package main and statically resolved preload expressions. `ipcMain.handle` and `ipcMain.on` declare renderer ingress and remain separate from main-to-renderer events. The compiler places the generated policy in `assets/app/e2a-ipc-policy.json`. Java checks ingress and egress at the port, and the Rust worker checks app dispatch and emitted events. Dynamic names require exact reviewed entries through `--ipc-allow`. Private lifecycle and OS handoff messages stay outside the app channel policy.
+- **Offline WebView:** The generated manifest omits network permissions. The local asset interceptor serves the app-assets origin and denies other network resources. External web links hand off to the system browser only after user action.
+
+The autopsy contract records inferred types for literal arguments and marks unresolved expressions as unknown. Channel access is checked by exact name and direction. The parity slice covers the payload and concurrent invoke behavior of the JSON-based wire format.
 
 ## Binary Specialization (`Cargo [features]`)
 

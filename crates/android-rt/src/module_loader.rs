@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 const BUILTIN_SPECIFIERS: &[&str] = &[
     "electron",
@@ -63,24 +63,7 @@ impl E2AModuleLoader {
     }
 
     fn normalize_resolved(&self, base_dir: &Path, spec: &str) -> Result<PathBuf, String> {
-        let raw = Path::new(spec);
-        let joined = if raw.is_absolute() {
-            raw.to_path_buf()
-        } else {
-            base_dir.join(raw)
-        };
-        let mut clean = PathBuf::new();
-        for comp in joined.components() {
-            match comp {
-                Component::RootDir => clean.push("/"),
-                Component::Normal(p) => clean.push(p),
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    clean.pop();
-                }
-                Component::Prefix(_) => {}
-            }
-        }
+        let clean = crate::normalize_path(&base_dir.join(spec));
         if !clean.starts_with(&self.app_root) {
             return Err(format!(
                 "Module resolution outside app sandbox: {}",
@@ -91,7 +74,7 @@ impl E2AModuleLoader {
     }
 
     fn resolve_file_candidate(&self, referrer_dir: &Path, spec: &str) -> Result<PathBuf, String> {
-        let is_rel = spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/');
+        let is_rel = is_file_specifier(spec);
         let base_target = if is_rel {
             self.normalize_resolved(referrer_dir, spec)?
         } else {
@@ -192,8 +175,7 @@ impl E2AModuleLoader {
             return Ok(module);
         }
 
-        let is_rel =
-            spec_str.starts_with("./") || spec_str.starts_with("../") || spec_str.starts_with('/');
+        let is_rel = is_file_specifier(spec_str);
 
         // Approved compatibility adapters override node_modules resolution for their exact
         // specifier (the CJS require path performs the actual load and bookkeeping).
@@ -275,7 +257,7 @@ impl E2AModuleLoader {
         let loader_fn = loader_val
             .as_callable()
             .ok_or_else(|| JsNativeError::error().with_message("__e2aLoadCjsFile missing"))?;
-        let path_str = resolved.to_string_lossy().into_owned();
+        let path_str = crate::path_for_js(&resolved);
         let val = loader_fn.call(&JsValue::undefined(), &[js_string!(path_str).into()], ctx)?;
         let module = self.wrap_value_as_synthetic(val, Some(resolved), ctx)?;
         self.cache.borrow_mut().insert(cache_key, module.clone());
@@ -311,12 +293,15 @@ impl ModuleLoader for E2AModuleLoader {
 
     fn init_import_meta(&self, import_meta: &JsObject, module: &Module, context: &mut Context) {
         if let Some(p) = module.path() {
-            let file_url = format!("file://{}", p.display());
-            let dir_str = p
-                .parent()
-                .map(|d| d.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let file_str = p.to_string_lossy().into_owned();
+            let file_str = crate::path_for_js(p);
+            let file_url = if cfg!(windows) && file_str.starts_with("//") {
+                format!("file:{file_str}")
+            } else if cfg!(windows) {
+                format!("file:///{file_str}")
+            } else {
+                format!("file://{file_str}")
+            };
+            let dir_str = p.parent().map(crate::path_for_js).unwrap_or_default();
             let _ = import_meta.define_property_or_throw(
                 js_string!("url"),
                 PropertyDescriptor::builder()
@@ -349,4 +334,11 @@ impl ModuleLoader for E2AModuleLoader {
             );
         }
     }
+}
+
+fn is_file_specifier(spec: &str) -> bool {
+    spec.starts_with("./")
+        || spec.starts_with("../")
+        || spec.starts_with('/')
+        || Path::new(spec).is_absolute()
 }

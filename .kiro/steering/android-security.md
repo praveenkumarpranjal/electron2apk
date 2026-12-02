@@ -1,0 +1,9 @@
+# Android security steering
+
+- Preserve the origin-bound WebMessageChannel handshake and restrictive CSP. Keep JavaScript interface registration absent. Accept app IPC only for declared channel and direction pairs. Treat private runtime messages separately and validate their type, origin, and direction.
+- Treat input bundles, report paths, renderer messages, and native results as untrusted. Canonicalize paths at use time, validate existing ancestors for new targets, and enforce containment for both ends of a rename. Keep filesystem I/O in app-owned storage. User documents enter and leave through the Storage Access Framework and its URI grants.
+- Keep `MANAGE_EXTERNAL_STORAGE` and broad storage permissions absent. Keep the Android runtime offline. The baseline declares `INTERNET`; remove that permission and block nonlocal WebView resources during the offline slice. Verify that bundled assets and SAF still work. Any other new permission requires a written justification in this file before implementation.
+- Store secrets with Android Keystore where applicable. Keep signing passwords, URI grants, app data, raw IPC bodies, and secrets out of reports, logcat, crash summaries, and MCP replies.
+- Treat external intents as separate user-initiated OS handoffs. Validate schemes and foreground user intent. Cover denied requests and any unsupported shell semantics in the contract.
+- Use a workspace path allow-list, bounded requests and output, and executable plus argument arrays in MCP. Require `confirm: true` for builds and installation. Restrict logcat to project tags and redact before returning evidence.
+- Generated adapters move from draft through the existing policy, verification, explicit approval, and pinned-hash packaging steps. A hook only drafts or proposes a diff for review.

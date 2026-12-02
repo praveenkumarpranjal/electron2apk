@@ -638,7 +638,7 @@ fn scan_extra_main_files(
     }
 }
 
-fn classify_electron_api(api: &str) -> (CapabilityStatus, &'static str) {
+pub fn classify_electron_api(api: &str) -> (CapabilityStatus, &'static str) {
     match api {
         "app" | "BrowserWindow" | "ipcMain" | "ipcRenderer" | "contextBridge" | "clipboard"
         | "shell" | "Menu" | "screen" | "session" | "nativeTheme" => (
@@ -660,7 +660,7 @@ fn classify_electron_api(api: &str) -> (CapabilityStatus, &'static str) {
     }
 }
 
-fn classify_node_or_npm(dep: &str) -> (CapabilityStatus, &'static str) {
+pub fn classify_node_or_npm(dep: &str) -> (CapabilityStatus, &'static str) {
     let base = dep.strip_prefix("node:").unwrap_or(dep);
     match base {
         "fs" | "fs/promises" | "path" | "os" | "crypto" | "events" | "url" | "util"
@@ -689,7 +689,7 @@ fn classify_node_or_npm(dep: &str) -> (CapabilityStatus, &'static str) {
         ),
         "http" | "https" | "net" | "tls" => (
             CapabilityStatus::Unsupported,
-            "Main-process Node sockets not implemented (WebView fetch works)",
+            "Main-process Node sockets are unavailable in the offline Android runtime",
         ),
         "worker_threads" | "vm" | "ffi-rs" | "sharp" | "usb" | "serialport"
         | "@parcel/watcher" => (

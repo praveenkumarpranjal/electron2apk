@@ -1,2 +1,6 @@
 [target.aarch64-linux-android]
 linker = "scripts/android-aarch64-linker.py"
+rustflags = [
+    "-Clink-arg=--target=aarch64-linux-android26",
+    "-Clink-arg=-Wl,-z,max-page-size=16384,-z,common-page-size=16384",
+]

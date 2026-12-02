@@ -284,46 +284,57 @@ pub const JS_BOOTSTRAP: &str = r#"
     };
   }
 
+  function pathRoot(s) {
+    if (osInfo.windowsHost) {
+      const winRoot = s.match(/^(?:[A-Za-z]:\/|\/\/[^/]+\/[^/]+(?:\/|$))/);
+      if (winRoot) return winRoot[0].replace(/\/?$/, '/');
+    }
+    return s.startsWith('/') ? '/' : '';
+  }
+
   const pathMod = {
     sep: '/',
     delimiter: ':',
     join: (...parts) => {
       const cleaned = [];
-      let isAbs = false;
+      let root = '';
       for (const part of parts) {
         if (part === undefined || part === null) continue;
-        const s = String(part);
+        let s = String(part);
         if (!s) continue;
-        if (cleaned.length === 0 && s.startsWith('/')) isAbs = true;
+        if (!root && cleaned.length === 0) {
+          root = pathRoot(s);
+          s = s.slice(root.length);
+        }
         for (const seg of s.split('/')) {
           if (!seg || seg === '.') continue;
           if (seg === '..') {
             if (cleaned.length > 0 && cleaned[cleaned.length - 1] !== '..') cleaned.pop();
-            else if (!isAbs) cleaned.push('..');
+            else if (!root) cleaned.push('..');
           } else {
             cleaned.push(seg);
           }
         }
       }
-      const res = (isAbs ? '/' : '') + cleaned.join('/');
-      return res || (isAbs ? '/' : '.');
+      return root + cleaned.join('/') || '.';
     },
     resolve: (...parts) => {
       let acc = osInfo.appDir;
       for (const p of parts) {
         if (!p) continue;
         const s = String(p);
-        acc = s.startsWith('/') ? pathMod.join(s) : pathMod.join(acc, s);
+        acc = pathMod.isAbsolute(s) ? pathMod.join(s) : pathMod.join(acc, s);
       }
       return acc;
     },
     dirname: (p) => {
       const s = String(p);
-      if (s === '/') return '/';
+      const root = pathRoot(s);
+      if (root.length >= s.length && root) return root;
       const trimmed = s.length > 1 && s.endsWith('/') ? s.slice(0, -1) : s;
       const idx = trimmed.lastIndexOf('/');
       if (idx < 0) return '.';
-      if (idx === 0) return '/';
+      if (idx < root.length) return root;
       return trimmed.slice(0, idx);
     },
     basename: (p, ext) => {
@@ -338,7 +349,7 @@ pub const JS_BOOTSTRAP: &str = r#"
       return idx > 0 ? base.slice(idx) : '';
     },
     normalize: (p) => pathMod.join(String(p)),
-    isAbsolute: (p) => String(p).startsWith('/'),
+    isAbsolute: (p) => Boolean(pathRoot(String(p))),
     win32: { normalize: (p) => String(p) },
     posix: null,
   };
@@ -593,10 +604,16 @@ pub const JS_BOOTSTRAP: &str = r#"
   const urlMod = {
     fileURLToPath: (u) => {
       const s = typeof u === 'string' ? u : (u && u.href ? String(u.href) : String(u));
-      return decodeURIComponent(s.replace(/^file:\/\//, ''));
+      const path = decodeURIComponent(s.replace(/^file:\/\//, ''));
+      if (osInfo.windowsHost && /^[/]?[A-Za-z]:\//.test(path)) return path.replace(/^\//, '');
+      if (osInfo.windowsHost && /^file:\/\/[^/]/.test(s)) return '//' + path;
+      return path;
     },
     pathToFileURL: (p) => {
-      const href = 'file://' + encodeURI(pathMod.resolve(String(p)));
+      const path = pathMod.resolve(String(p));
+      const prefix = osInfo.windowsHost && path.startsWith('//') ? 'file:' :
+        path.startsWith('/') ? 'file://' : 'file:///';
+      const href = prefix + encodeURI(path);
       return { href, toString: () => href };
     },
     format: (obj) => {
@@ -1275,7 +1292,7 @@ pub const JS_BOOTSTRAP: &str = r#"
       const key = String(id);
       if (Object.prototype.hasOwnProperty.call(moduleCache, key)) return moduleCache[key];
 
-      const isRel = key.startsWith('./') || key.startsWith('../') || key.startsWith('/');
+      const isRel = key.startsWith('./') || key.startsWith('../') || pathMod.isAbsolute(key);
       if (!isRel) {
         const adapted = loadAdapter(key);
         if (adapted !== undefined) return adapted;

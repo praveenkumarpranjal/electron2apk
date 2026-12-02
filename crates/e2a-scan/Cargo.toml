@@ -1,0 +1,23 @@
+[package]
+name = "e2a-scan"
+description = "Static Electron API and IPC inventory for electron2apk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+asar-core = { path = "../asar-core" }
+oxc_allocator = "0.75"
+oxc_ast = "0.75"
+oxc_ast_visit = "0.75"
+oxc_parser = "0.75"
+oxc_span = "0.75"
+oxc_syntax = "0.75"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+walkdir = "2"
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"

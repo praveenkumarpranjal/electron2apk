@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/asar-core",
+    "crates/e2a-scan",
     "crates/android-rt",
     "crates/electron2apk-cli",
 ]

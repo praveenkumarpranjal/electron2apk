@@ -21,8 +21,6 @@ pub fn android_manifest(
     android:versionCode="{version_code}"
     android:versionName="{esc_ver}">
 
-    <uses-permission android:name="android.permission.INTERNET" />
-
     <application
         android:allowBackup="true"
         android:hardwareAccelerated="true"
@@ -676,6 +674,7 @@ pub fn main_activity_java(
         r##"package dev.electron2apk.runtime;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.res.AssetManager;
 import android.graphics.Bitmap;
@@ -739,6 +738,7 @@ public final class MainActivity extends Activity {{
     private final String bridgeInitMagic = "__e2a_port_init__:" + UUID.randomUUID().toString();
     private WebView webView;
     private volatile WebMessagePort activeJsPort;
+    private JSONObject ipcAllowList = new JSONObject();
     private volatile boolean portBoundForLoad = false;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService ipcExecutor = Executors.newSingleThreadExecutor();
@@ -768,6 +768,15 @@ public final class MainActivity extends Activity {{
         super.onCreate(savedInstanceState);
         NativeAdapters.init(this);
         NativeAdapters.setActivity(this);
+        try {{
+            JSONObject policy = new JSONObject(new String(
+                    readAssetBytes("app/e2a-ipc-policy.json"), StandardCharsets.UTF_8));
+            if ("e2a.ipc/v1".equals(policy.optString("schema"))) {{
+                ipcAllowList = policy.getJSONObject("allowList");
+            }}
+        }} catch (Exception e) {{
+            Log.e(TAG, "IPC policy unavailable. App channels are denied.");
+        }}
 
         FrameLayout root = new FrameLayout(this);
         try {{
@@ -794,6 +803,8 @@ public final class MainActivity extends Activity {{
         settings.setDomStorageEnabled(true);
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
+        settings.setBlockNetworkLoads(true);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setUseWideViewPort(true);
         settings.setLoadWithOverviewMode(true);
         settings.setMediaPlaybackRequiresUserGesture(false);
@@ -821,39 +832,31 @@ public final class MainActivity extends Activity {{
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {{
                 super.onPageStarted(view, url, favicon);
+                WebMessagePort previousPort = activeJsPort;
                 activeJsPort = null;
                 portBoundForLoad = false;
+                if (previousPort != null) previousPort.close();
             }}
 
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {{
                 Uri url = request.getUrl();
                 if (url == null) return true;
-                String scheme = url.getScheme() == null ? "" : url.getScheme().toLowerCase();
-                String host = url.getHost() == null ? "" : url.getHost();
-                if ("https".equals(scheme) && ORIGIN_HOST.equalsIgnoreCase(host)) {{
-                    return false;
-                }}
+                if (isAppOrigin(url)) return false;
                 if (!request.isForMainFrame()) {{
-                    if ("about".equals(scheme)) return false;
-                    Log.w(TAG, "Blocked untrusted subframe navigation: " + url);
-                    return true;
+                    return !isLocalDocument(url);
                 }}
-                if ("http".equals(scheme) || "https".equals(scheme)) {{
-                    try {{
-                        startActivity(new Intent(Intent.ACTION_VIEW, url));
-                    }} catch (Exception ignored) {{}}
-                }} else {{
-                    Log.w(TAG, "Blocked unsafe WebView navigation to: " + url);
-                }}
+                if (request.hasGesture() && isExternalWebLink(url)) openExternalLink(url);
                 return true;
             }}
 
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {{
                 Uri url = request.getUrl();
-                if (url == null || !ORIGIN_HOST.equalsIgnoreCase(url.getHost())) {{
-                    return super.shouldInterceptRequest(view, request);
+                if (!isAppOrigin(url)) {{
+                    if (url != null && isLocalDocument(url)) return null;
+                    return new WebResourceResponse("text/plain", "UTF-8", 403, "Offline",
+                            java.util.Collections.emptyMap(), new ByteArrayInputStream(new byte[0]));
                 }}
                 String path = url.getPath();
                 if (path == null || path.equals("/") || path.isEmpty()) {{
@@ -885,7 +888,8 @@ public final class MainActivity extends Activity {{
                     if ("text/html".equals(mime)) {{
                         secHeaders.put(
                                 "Content-Security-Policy",
-                                "default-src 'self' https: data: blob: 'unsafe-inline' 'unsafe-eval'; " +
+                                "default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'; " +
+                                "connect-src 'self'; " +
                                 "frame-src 'self' about: blob: data:; " +
                                 "object-src 'none'; " +
                                 "form-action 'none'; " +
@@ -916,14 +920,14 @@ public final class MainActivity extends Activity {{
             @Override
             public void onPageFinished(WebView view, String url) {{
                 super.onPageFinished(view, url);
-                if (url != null && url.startsWith(ORIGIN_BASE) && !portBoundForLoad) {{
+                if (url != null && isAppOrigin(Uri.parse(url)) && !portBoundForLoad) {{
                     attachWebMessagePort(view);
                     portBoundForLoad = true;
+                    ipcExecutor.execute(() -> {{
+                        RustBridge.nativeSendIpc("__e2a:did-finish-load", "[]");
+                        drainRendererEventsToWebView();
+                    }});
                 }}
-                ipcExecutor.execute(() -> {{
-                    RustBridge.nativeSendIpc("__e2a:did-finish-load", "[]");
-                    drainRendererEventsToWebView();
-                }});
             }}
         }});
 
@@ -965,6 +969,43 @@ public final class MainActivity extends Activity {{
         }});
     }}
 
+    private static boolean isAppOrigin(Uri uri) {{
+        return uri != null && "https".equalsIgnoreCase(uri.getScheme())
+                && ORIGIN_HOST.equalsIgnoreCase(uri.getHost()) && uri.getUserInfo() == null
+                && (uri.getPort() == -1 || uri.getPort() == 443);
+    }}
+
+    private static boolean isLocalDocument(Uri uri) {{
+        String scheme = uri.getScheme();
+        return "about".equals(scheme) || "blob".equals(scheme) || "data".equals(scheme);
+    }}
+
+    private static boolean isExternalWebLink(Uri uri) {{
+        String scheme = uri.getScheme();
+        return ("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme))
+                && uri.getHost() != null && uri.getUserInfo() == null && !isAppOrigin(uri);
+    }}
+
+    private void openExternalLink(Uri uri) {{
+        try {{
+            startActivity(new Intent(Intent.ACTION_VIEW, uri));
+        }} catch (android.content.ActivityNotFoundException | SecurityException ignored) {{}}
+    }}
+
+    private boolean isAllowedAppChannel(String direction, String channel) {{
+        if (channel.isEmpty() || channel.startsWith("__e2a:")
+                || channel.getBytes(StandardCharsets.UTF_8).length > 256) return false;
+        for (int i = 0; i < channel.length(); i++) {{
+            if (Character.isISOControl(channel.charAt(i))) return false;
+        }}
+        JSONArray channels = ipcAllowList.optJSONArray(direction);
+        if (channels == null) return false;
+        for (int i = 0; i < channels.length(); i++) {{
+            if (channel.equals(channels.opt(i))) return true;
+        }}
+        return false;
+    }}
+
     private void attachWebMessagePort(WebView view) {{
         WebMessagePort[] channel = view.createWebMessageChannel();
         final WebMessagePort localPort = channel[0];
@@ -987,6 +1028,7 @@ public final class MainActivity extends Activity {{
 
     private void handleRendererPortMessage(final WebMessagePort replyPort, final String rawJson) {{
         ipcExecutor.execute(() -> {{
+            if (replyPort != activeJsPort) return;
             try {{
                 JSONObject req = new JSONObject(rawJson);
                 String kind = req.optString("type", "");
@@ -994,7 +1036,9 @@ public final class MainActivity extends Activity {{
                     int reqId = req.optInt("reqId", -1);
                     String ch = req.optString("channel", "");
                     String argsJson = req.optString("args", "[]");
-                    String respJson = RustBridge.nativeInvokeIpc(ch, argsJson);
+                    String respJson = isAllowedAppChannel("invoke", ch)
+                            ? RustBridge.nativeInvokeIpc(ch, argsJson)
+                            : new JSONObject().put("ok", false).put("error", "IPC channel is not allowed").toString();
 
                     JSONObject reply = new JSONObject();
                     reply.put("type", "ipcResult");
@@ -1002,6 +1046,7 @@ public final class MainActivity extends Activity {{
                     reply.put("resp", respJson);
                     final String payload = reply.toString();
                     mainHandler.post(() -> {{
+                        if (replyPort != activeJsPort) return;
                         try {{
                             replyPort.postMessage(new WebMessage(payload));
                         }} catch (Exception ignored) {{}}
@@ -1009,6 +1054,7 @@ public final class MainActivity extends Activity {{
                     drainRendererEventsToWebView();
                 }} else if ("send".equals(kind)) {{
                     String ch = req.optString("channel", "");
+                    if (!isAllowedAppChannel("send", ch)) return;
                     String argsJson = req.optString("args", "[]");
                     RustBridge.nativeSendIpc(ch, argsJson);
                     drainRendererEventsToWebView();
@@ -1021,6 +1067,7 @@ public final class MainActivity extends Activity {{
                     reply.put("data", snap);
                     final String payload = reply.toString();
                     mainHandler.post(() -> {{
+                        if (replyPort != activeJsPort) return;
                         try {{
                             replyPort.postMessage(new WebMessage(payload));
                         }} catch (Exception ignored) {{}}
@@ -1394,22 +1441,27 @@ public final class MainActivity extends Activity {{
                 String argsStr = ev.opt("args") != null ? ev.get("args").toString() : "[]";
                 if ("__e2a:openExternal".equals(ch)) {{
                     JSONArray a = new JSONArray(argsStr);
-                    String url = a.optString(0, "");
-                    if (!url.isEmpty()) {{
+                    Uri uri = Uri.parse(a.optString(0, ""));
+                    if (isExternalWebLink(uri)) {{
                         mainHandler.post(() -> {{
-                            try {{
-                                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
-                            }} catch (Exception ignored) {{}}
+                            if (!isResumed || port != activeJsPort) return;
+                            new AlertDialog.Builder(MainActivity.this)
+                                    .setMessage("Open " + uri.getHost() + " in your browser?")
+                                    .setNegativeButton(android.R.string.cancel, null)
+                                    .setPositiveButton("Open", (dialog, which) -> openExternalLink(uri))
+                                    .show();
                         }});
                     }}
                     continue;
                 }}
+                if (!isAllowedAppChannel("receive", ch)) continue;
                 JSONObject pkt = new JSONObject();
                 pkt.put("type", "ipcEvent");
                 pkt.put("channel", ch);
                 pkt.put("args", argsStr);
                 final String payload = pkt.toString();
                 mainHandler.post(() -> {{
+                    if (port != activeJsPort) return;
                     try {{
                         port.postMessage(new WebMessage(payload));
                     }} catch (Exception ignored) {{}}

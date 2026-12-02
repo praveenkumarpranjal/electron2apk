@@ -1,5 +1,6 @@
 mod apk_builder;
 mod repair;
+mod reports;
 mod templates;
 mod toolchain;
 
@@ -36,6 +37,19 @@ enum Commands {
     Inspect {
         /// Path to app.asar, MyApp.dmg, MyApp.zip, MyApp.app, or unpacked Electron folder
         input: PathBuf,
+    },
+    /// Scan Electron and Node API use and emit the typed IPC contract
+    Autopsy {
+        input: PathBuf,
+        #[arg(long, value_enum, default_value = "text")]
+        format: reports::ReportFormat,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Compare the actual Electron input, extracted payload, and APK sizes
+    Bloat {
+        input: PathBuf,
+        apk: PathBuf,
     },
     /// Run differential conformance tests comparing host Node.js vs electron2apk (Rust + Boa)
     Conformance {
@@ -88,6 +102,9 @@ enum Commands {
         /// Package developer-approved compatibility adapters from a repair workspace
         #[arg(long, value_name = "REPAIR_WORKSPACE")]
         adapters: Option<PathBuf>,
+        /// JSON file with reviewed exact invoke, send, or receive channel names
+        #[arg(long, value_name = "JSON")]
+        ipc_allow: Option<PathBuf>,
     },
     /// Autonomous Compatibility Repair Engine: capture gaps, generate + differentially test adapters
     Repair {
@@ -404,6 +421,14 @@ fn cmd_conformance(suite: &Path, report_out: &Path) -> Result<(), String> {
     let rt_cases: Vec<ConformanceCase> = serde_json::from_str(&rt_json)
         .map_err(|e| format!("Failed parsing electron2apk JSON output: {e}"))?;
 
+    if node_cases.is_empty() || node_cases.len() != rt_cases.len() {
+        return Err(format!(
+            "Expected matching nonempty conformance results. Node returned {} case(s), and the runtime returned {}.",
+            node_cases.len(),
+            rt_cases.len()
+        ));
+    }
+
     let mut per_cat: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut mismatches = Vec::new();
 
@@ -417,13 +442,9 @@ fn cmd_conformance(suite: &Path, report_out: &Path) -> Result<(), String> {
         }
     }
 
-    let total = node_cases.len().min(rt_cases.len());
+    let total = node_cases.len();
     let passed = total - mismatches.len();
-    let pct = if total == 0 {
-        0.0
-    } else {
-        (passed as f64 / total as f64) * 100.0
-    };
+    let pct = (passed as f64 / total as f64) * 100.0;
 
     println!("electron2apk differential conformance (Node.js {node_ver} vs Rust + Boa)");
     println!("---------------------------------------------------------------------");
@@ -435,7 +456,7 @@ fn cmd_conformance(suite: &Path, report_out: &Path) -> Result<(), String> {
     let mut md = String::new();
     md.push_str("# `electron2apk` Differential Conformance Report\n\n");
     md.push_str(&format!(
-        "Differential execution of [suite.mjs]({}) on host **Node.js `{node_ver}`** vs **`android-rt` (`BoaMainEngine`)**.\n\n",
+        "Differential execution of `{}` on host **Node.js `{node_ver}`** vs **`android-rt` (`BoaMainEngine`)**.\n\n",
         suite.display()
     ));
     md.push_str(&format!("**Result:** **{passed}/{total} ({pct:.1}%) identical**\n\n"));
@@ -472,6 +493,10 @@ fn main() {
     let res = match cli.command {
         Commands::Doctor => cmd_doctor(),
         Commands::Inspect { input } => cmd_inspect(&input),
+        Commands::Autopsy { input, format, output } => {
+            reports::autopsy(&input, format, output.as_deref())
+        }
+        Commands::Bloat { input, apk } => reports::bloat(&input, &apk),
         Commands::Conformance { suite, report } => cmd_conformance(&suite, &report),
         Commands::Repair { action } => cmd_repair(action),
         Commands::PackAsar { dir, output } => pack_asar(&dir, &output)
@@ -497,6 +522,7 @@ fn main() {
             run,
             device,
             adapters,
+            ipc_allow,
         } => Toolchain::discover().and_then(|tc| {
             let report = build_apk(
                 &tc,
@@ -512,6 +538,7 @@ fn main() {
                     run,
                     device,
                     adapters,
+                    ipc_allow,
                 },
             )?;
             println!("Built Android APK successfully!");

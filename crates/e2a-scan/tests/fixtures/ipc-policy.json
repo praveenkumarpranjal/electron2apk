@@ -1,0 +1,5 @@
+{
+  "invoke": ["prefs:read"],
+  "send": ["prefs:write"],
+  "receive": ["prefs:changed"]
+}

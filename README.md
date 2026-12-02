@@ -4,7 +4,7 @@
 
 **`electron2apk`** (`v0.4.0`) is a Rust-powered Electron compatibility runtime and zero-Gradle Android APK compiler that runs compatible desktop Electron applications (`.asar`, macOS `.dmg`, `.zip`, `.app`, or unpacked directories) on `arm64-v8a` Android devices without bundling Node.js, Chromium, or `proot`/VMs.
 
-> **Supported Build Host & Target (`v0.4.0`):** Apple Silicon macOS host targeting `arm64-v8a` Android devices (verified on Android 15).
+The compiler targets Android `arm64-v8a` from Apple Silicon macOS and x64 Windows. DMG inputs require macOS.
 
 ---
 
@@ -43,7 +43,7 @@ Instead of shipping ~180 MB of Chromium and ~80 MB of Node.js/V8 inside every AP
 
 ```bash
 ./target/release/electron2apk repair run dist/myapp.asar --workspace e2a-repair --workload e2a-workload.json
-./target/release/electron2apk repair approve electron-store --workspace e2a-repair
+./target/release/electron2apk repair approve electron-squirrel-startup --workspace e2a-repair
 ./target/release/electron2apk build dist/myapp.asar -o dist/myapp.apk --adapters e2a-repair
 ```
 
@@ -55,6 +55,7 @@ Instead of shipping ~180 MB of Chromium and ~80 MB of Node.js/V8 inside every AP
 - **Rust**: `rustup` toolchain with `aarch64-linux-android` target installed (`rustup target add aarch64-linux-android`)
 - **Host C Compiler**: Apple Xcode Command Line Tools (`xcode-select --install`, providing `clang` to build `scripts/unwind_stub.c`)
 - **JDK**: OpenJDK 17+ (`brew install openjdk`)
+- **Node.js**: 22 or later for differential conformance and desktop repair references
 - **Android SDK Tools**: `android-commandlinetools` (`platforms;android-34`, `build-tools;35.0.0`, `platform-tools`)
 - **Android Link Libraries (either source)**:
   - Android NDK (`$ANDROID_NDK_HOME` or `$ANDROID_HOME/ndk/*`), **or**
@@ -86,6 +87,42 @@ cargo build --release -p electron2apk-cli
 ```
 
 > **Runtime Selection Rules:** `--runtime-so <path>` overrides `ELECTRON2APK_RT_SO`, which overrides managed runtime selection. `--specialize` compiles into isolated `<target-dir>/specialized/<features>` directories, while ordinary workspace builds invoke Cargo incrementally using Cargo's configured target directory and reported artifact path so `libelectron2apk_rt.so` stays source-current and verified against all 4 default feature markers.
+
+## IPC Chimera
+
+Use `autopsy` to see the Electron and Node API inventory, native addon markers, preload diagnostics, and typed IPC observations. Its overall coverage and startup viability come from the same analyzer as `inspect`. JSON includes the contract and exact channel allow-list. The HTML report opens offline.
+
+```bash
+electron2apk autopsy examples/voltpad
+electron2apk autopsy examples/voltpad --format json -o dist/voltpad-autopsy.json
+electron2apk autopsy examples/voltpad --format html -o dist/voltpad-autopsy.html
+electron2apk bloat examples/voltpad dist/voltpad.apk
+```
+
+Generated APKs load bundled WebView content offline and enforce channel names and directions on the existing WebMessageChannel. If a channel is computed at runtime, review the autopsy and pass its exact name in an `--ipc-allow` JSON file. The supported keys are `invoke` and `send` for renderer-to-main calls, and `receive` for main-to-renderer events.
+
+```json
+{"invoke": ["preferences:read"], "send": [], "receive": ["preferences:changed"]}
+```
+
+## Fresh Checkout Build on Windows x64
+
+Install Rust with the MSVC toolchain and Visual Studio C++ Build Tools, JDK 17 or later, Node.js 22 or later, and the Android SDK command-line tools. Set `JAVA_HOME` to the JDK directory and `ANDROID_HOME` to the SDK directory. Run these commands in PowerShell from the repository root.
+
+```powershell
+& "$env:ANDROID_HOME\cmdline-tools\latest\bin\sdkmanager.bat" 'platforms;android-34' 'build-tools;35.0.0' 'ndk;28.2.13676358' 'platform-tools'
+rustup target add aarch64-linux-android
+cargo test --workspace --locked
+cargo build --locked --release -p electron2apk-cli
+
+$e2a = '.\target\release\electron2apk.exe'
+& $e2a doctor
+& $e2a conformance --report dist/conformance.md
+& $e2a pack-asar examples/voltpad -o dist/voltpad.asar
+& $e2a build dist/voltpad.asar -o dist/voltpad.apk --package dev.kirowin.voltpad --name VoltPad
+```
+
+`build` uses the installed NDK to compile the Android runtime and checks the APK signature and 16 KiB ZIP alignment. The APK uses the local debug signing key. Host replay on Windows reports PTY operations as unavailable. The Android runtime in the APK includes the native PTY adapter when enabled.
 
 ---
 

@@ -14,12 +14,11 @@ path = "src/main.rs"
 android-rt = { path = "../android-rt" }
 asar-core = { path = "../asar-core" }
 clap = { version = "4", features = ["derive"] }
+e2a-scan = { path = "../e2a-scan" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tempfile = "3"
 thiserror = "2"
 walkdir = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
-
-[dev-dependencies]
-tempfile = "3"

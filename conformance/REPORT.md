@@ -1,6 +1,6 @@
 # `electron2apk` Differential Conformance Report
 
-Differential execution of [suite.mjs](conformance/suite.mjs) on host **Node.js `v26.3.0`** vs **`android-rt` (`BoaMainEngine`)**.
+Differential execution of [suite.mjs](suite.mjs) on host **Node.js `v26.3.0`** vs **`android-rt` (`BoaMainEngine`)**.
 
 **Result:** **46/46 (100.0%) identical**
 

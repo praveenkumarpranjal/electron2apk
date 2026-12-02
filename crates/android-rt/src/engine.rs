@@ -18,6 +18,8 @@ pub trait JsMainEngine {
     fn invoke_ipc(&mut self, channel: String, args_json: String) -> IpcResponse;
     fn send_ipc(&mut self, channel: String, args_json: String);
     fn tick_timers(&mut self, expired_ids: Vec<u64>);
+    #[cfg(all(feature = "pty", unix))]
     fn on_pty_data(&mut self, id: u32, data: String);
+    #[cfg(all(feature = "pty", unix))]
     fn on_pty_exit(&mut self, id: u32, exit_code: i32);
 }

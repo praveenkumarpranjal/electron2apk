@@ -71,8 +71,15 @@ pub fn inspect_runtime_so_features(so_path: &Path) -> Result<Option<BTreeSet<Str
     Ok(Some(feats))
 }
 
+fn executable(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}{}", env::consts::EXE_SUFFIX))
+}
+
 fn valid_java_home(dir: &Path) -> bool {
-    dir.join("bin/java").is_file() && dir.join("bin/javac").is_file()
+    let bin = dir.join("bin");
+    ["java", "javac", "keytool"]
+        .iter()
+        .all(|name| executable(&bin, name).is_file())
 }
 
 pub fn resolve_java_home() -> Result<PathBuf, String> {
@@ -80,6 +87,14 @@ pub fn resolve_java_home() -> Result<PathBuf, String> {
         let p = PathBuf::from(jh);
         if valid_java_home(&p) {
             return Ok(p);
+        }
+    }
+
+    if let Some(path) = env::var_os("PATH") {
+        for bin in env::split_paths(&path) {
+            if let Some(dir) = bin.parent().filter(|dir| valid_java_home(dir)) {
+                return Ok(dir.to_path_buf());
+            }
         }
     }
 
@@ -104,7 +119,7 @@ pub fn resolve_java_home() -> Result<PathBuf, String> {
     }
 
     Err(
-        "Could not locate a valid JDK (java/javac). Install OpenJDK (e.g. `brew install openjdk`) or set JAVA_HOME."
+        "Could not locate a JDK. Install JDK 17 or later and set JAVA_HOME to its installation directory."
             .into(),
     )
 }
@@ -117,8 +132,11 @@ fn find_sdk_root() -> Result<PathBuf, String> {
         }
     }
     candidates.push(PathBuf::from("/opt/homebrew/share/android-commandlinetools"));
-    if let Ok(home) = env::var("HOME") {
-        candidates.push(PathBuf::from(home).join("Library/Android/sdk"));
+    if let Some(home) = env::home_dir() {
+        candidates.push(home.join("Library/Android/sdk"));
+    }
+    if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local_app_data).join("Android/sdk"));
     }
 
     for c in candidates {
@@ -135,7 +153,7 @@ fn find_sdk_root() -> Result<PathBuf, String> {
 /// Locate `adb` without requiring the full build toolchain (used by `repair pull`).
 pub fn find_adb() -> PathBuf {
     if let Ok(root) = find_sdk_root() {
-        let p = root.join("platform-tools/adb");
+        let p = executable(&root.join("platform-tools"), "adb");
         if p.is_file() {
             return p;
         }
@@ -187,6 +205,13 @@ fn find_ndk_clang(sdk_root: &Path) -> Option<PathBuf> {
             if let Ok(entries) = fs::read_dir(&prebuilt) {
                 for e in entries.filter_map(Result::ok) {
                     let bin_dir = e.path().join("bin");
+                    if cfg!(windows) {
+                        let clang = executable(&bin_dir, "clang");
+                        if e.file_name() == "windows-x86_64" && clang.is_file() {
+                            return Some(clang);
+                        }
+                        continue;
+                    }
                     for api in [28, 29, 30, 31, 33, 34, 35, 26] {
                         let clang = bin_dir.join(format!("aarch64-linux-android{api}-clang"));
                         if clang.is_file() {
@@ -203,9 +228,10 @@ fn find_ndk_clang(sdk_root: &Path) -> Option<PathBuf> {
 impl Toolchain {
     pub fn discover() -> Result<Self, String> {
         let java_home = resolve_java_home()?;
-        let java = java_home.join("bin/java");
-        let javac = java_home.join("bin/javac");
-        let keytool = java_home.join("bin/keytool");
+        let java_bin = java_home.join("bin");
+        let java = executable(&java_bin, "java");
+        let javac = executable(&java_bin, "javac");
+        let keytool = executable(&java_bin, "keytool");
 
         let sdk_root = find_sdk_root()?;
 
@@ -231,10 +257,25 @@ impl Toolchain {
             )
         })?;
 
-        let aapt2 = build_tools_dir.join("aapt2");
-        let d8 = build_tools_dir.join("d8");
-        let zipalign = build_tools_dir.join("zipalign");
-        let apksigner = build_tools_dir.join("apksigner");
+        let major = build_tools_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.split('.').next())
+            .and_then(|major| major.parse::<u32>().ok());
+        if major.is_none_or(|major| major < 35) {
+            return Err("16 KiB APK alignment requires Android build-tools 35.0.0 or later. Run: sdkmanager \"build-tools;35.0.0\"".into());
+        }
+
+        let aapt2 = executable(&build_tools_dir, "aapt2");
+        let zipalign = executable(&build_tools_dir, "zipalign");
+        let (d8, apksigner) = if cfg!(windows) {
+            (
+                build_tools_dir.join("lib/d8.jar"),
+                build_tools_dir.join("lib/apksigner.jar"),
+            )
+        } else {
+            (build_tools_dir.join("d8"), build_tools_dir.join("apksigner"))
+        };
 
         for (name, path) in [
             ("aapt2", &aapt2),
@@ -250,7 +291,7 @@ impl Toolchain {
             }
         }
 
-        let adb_candidate = sdk_root.join("platform-tools/adb");
+        let adb_candidate = executable(&sdk_root.join("platform-tools"), "adb");
         let adb = if adb_candidate.is_file() {
             Some(adb_candidate)
         } else {
@@ -283,7 +324,17 @@ impl Toolchain {
     }
 
     pub fn command(&self, program: &Path) -> Command {
-        let mut cmd = Command::new(program);
+        let mut cmd = if cfg!(windows) && program == self.d8 {
+            let mut cmd = Command::new(&self.java);
+            cmd.arg("-cp").arg(program).arg("com.android.tools.r8.D8");
+            cmd
+        } else if cfg!(windows) && program == self.apksigner {
+            let mut cmd = Command::new(&self.java);
+            cmd.arg("-jar").arg(program);
+            cmd
+        } else {
+            Command::new(program)
+        };
         cmd.env("JAVA_HOME", &self.java_home);
         cmd
     }
@@ -371,8 +422,8 @@ pub fn find_runtime_so(explicit: Option<&Path>) -> Result<PathBuf, String> {
         }
     }
 
-    if let Ok(home) = env::var("HOME") {
-        candidates.push(PathBuf::from(home).join(".electron2apk/libelectron2apk_rt.so"));
+    if let Some(home) = env::home_dir() {
+        candidates.push(home.join(".electron2apk/libelectron2apk_rt.so"));
     }
 
     for c in &candidates {
@@ -403,11 +454,19 @@ fn run_cargo_android_build(
     cmd.current_dir(ws_root).args([
         "build",
         "--release",
+        "--locked",
         "-p",
         "android-rt",
         "--target",
         "aarch64-linux-android",
     ]);
+    if cfg!(windows) && env::var_os("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER").is_none() {
+        let ndk = find_ndk_clang(&find_sdk_root()?).ok_or_else(|| {
+            "Android NDK not found. Install the NDK in the Android SDK or set ANDROID_NDK_HOME."
+                .to_string()
+        })?;
+        cmd.env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", ndk);
+    }
     cmd.args(extra_args);
 
     let out = cmd
@@ -592,21 +651,22 @@ pub fn resolve_runtime_for_build(
 }
 
 pub fn ensure_debug_keystore(tc: &Toolchain) -> Result<PathBuf, String> {
-    let home = env::var("HOME").map_err(|_| "HOME env var not set".to_string())?;
-    let dir = PathBuf::from(home).join(".electron2apk");
+    let home = env::home_dir()
+        .ok_or_else(|| "Could not locate the user home directory".to_string())?;
+    let dir = home.join(".electron2apk");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let ks = dir.join("debug.keystore");
     if ks.is_file() {
         return Ok(ks);
     }
 
+    let stage = tempfile::tempdir_in(&dir).map_err(|e| e.to_string())?;
+    let staged_key = stage.path().join("debug.keystore");
     let out = tc
         .command(&tc.keytool)
+        .args(["-genkeypair", "-v", "-keystore"])
+        .arg(&staged_key)
         .args([
-            "-genkeypair",
-            "-v",
-            "-keystore",
-            ks.to_str().unwrap(),
             "-alias",
             "androiddebugkey",
             "-keyalg",
@@ -630,6 +690,12 @@ pub fn ensure_debug_keystore(tc: &Toolchain) -> Result<PathBuf, String> {
             "keytool failed: {}",
             String::from_utf8_lossy(&out.stderr)
         ));
+    }
+    let staged_key = tempfile::TempPath::try_from_path(staged_key).map_err(|e| e.to_string())?;
+    if let Err(err) = staged_key.persist_noclobber(&ks) {
+        if !ks.is_file() {
+            return Err(format!("Failed saving debug keystore {}: {err}", ks.display()));
+        }
     }
     Ok(ks)
 }

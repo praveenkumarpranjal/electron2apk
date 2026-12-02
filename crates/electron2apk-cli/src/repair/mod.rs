@@ -700,6 +700,7 @@ pub fn cmd_run(opts: &RunOptions) -> Result<(), String> {
     // 5. Rebuild (adapter set) and replay workload
     let replay_set = ws.join("candidates");
     let included = assemble_adapter_set(ws, &state, true, &replay_set)?;
+    state.replay = None;
     if included.is_empty() {
         println!("[5/5] Rebuild & replay      : skipped (no passing or approved adapters)");
     } else {
@@ -717,6 +718,7 @@ pub fn cmd_run(opts: &RunOptions) -> Result<(), String> {
         state.replay = Some(summary);
     }
     save_state(ws, &state)?;
+    refresh_existing_approvals(ws, &state)?;
     let _ = fs::remove_dir_all(&stage);
 
     // Developer approval
@@ -839,9 +841,12 @@ pub fn cmd_verify(
     entry.origin = Some("developer-edited / Kiro-assisted".into());
     entry.summary = Some(report.summary());
     entry.candidate_sha256 = Some(sha256_hex(source.as_bytes()));
+    entry.approved_sha256 = None;
     entry.policy = policy;
     entry.updated_at = now_secs();
+    state.replay = None;
     save_state(ws, &state)?;
+    refresh_existing_approvals(ws, &state)?;
     write_report(ws, &state)?;
     if report.passed {
         println!("Approve with: electron2apk repair approve {spec} --workspace {}", ws.display());
@@ -906,6 +911,13 @@ fn sync_approved_manifest(ws: &Path, state: &RepairState) -> Result<(), String> 
         &approved_dir.join(ADAPTERS_MANIFEST_NAME),
         &serde_json::json!({ "schema": ADAPTER_SET_SCHEMA, "adapters": adapters }),
     )
+}
+
+fn refresh_existing_approvals(ws: &Path, state: &RepairState) -> Result<(), String> {
+    if ws.join("approved").is_dir() {
+        sync_approved_manifest(ws, state)?;
+    }
+    Ok(())
 }
 
 pub fn cmd_approve(ws: &Path, spec: &str) -> Result<(), String> {
@@ -1004,27 +1016,30 @@ pub fn cmd_pull(device: Option<&str>, output: &Path, clear: bool) -> Result<(), 
     Ok(())
 }
 
-/// Verify and return the approved adapter set directory for `build --adapters`.
-pub fn approved_adapter_set(ws: &Path) -> Result<(PathBuf, Vec<String>), String> {
+/// Verify and stage the exact bytes of each approved adapter.
+pub fn stage_approved_adapters(ws: &Path, dest: &Path) -> Result<Vec<String>, String> {
     let state = load_state(ws)?;
     let dir = ws.join("approved");
     let manifest: serde_json::Value = read_json(&dir.join(ADAPTERS_MANIFEST_NAME))
         .map_err(|e| format!("No approved adapters in {} ({e})", ws.display()))?;
+    if manifest.get("schema").and_then(|schema| schema.as_str()) != Some(ADAPTER_SET_SCHEMA) {
+        return Err("Invalid approved adapter manifest schema".into());
+    }
     let entries = manifest
         .get("adapters")
         .and_then(|a| a.as_object())
-        .cloned()
-        .unwrap_or_default();
+        .ok_or_else(|| "Invalid entries in approved adapter manifest".to_string())?;
+    let mut payloads = Vec::new();
     let mut specs = Vec::new();
-    for (spec, entry) in &entries {
+    for (spec, entry) in entries {
         let m = state
             .modules
             .get(spec)
             .filter(|m| m.status == STATUS_APPROVED)
             .ok_or_else(|| format!("Adapter '{spec}' in manifest is not approved in repair.json"))?;
         let file = entry.get("file").and_then(|f| f.as_str()).unwrap_or("");
-        if file.is_empty() || file.contains('/') || file.contains('\\') || file.starts_with('.') {
-            return Err(format!("Adapter '{spec}' has an unsafe file name '{file}'"));
+        if file != format!("{}.js", slugify(spec)) {
+            return Err(format!("Adapter '{spec}' has an unexpected file name '{file}'"));
         }
         let bytes = fs::read(dir.join(file)).map_err(|e| format!("Failed reading adapter '{spec}': {e}"))?;
         let digest = sha256_hex(&bytes);
@@ -1034,9 +1049,25 @@ pub fn approved_adapter_set(ws: &Path) -> Result<(PathBuf, Vec<String>), String>
                 "Approved adapter '{spec}' does not match its approved SHA-256; refusing to package. Re-run `electron2apk repair verify` and `approve`."
             ));
         }
+        payloads.push((file, bytes));
         specs.push(spec.clone());
     }
-    Ok((dir, specs))
+    let approved_count = state
+        .modules
+        .values()
+        .filter(|m| m.status == STATUS_APPROVED)
+        .count();
+    if specs.len() != approved_count {
+        return Err(
+            "The approved manifest and repair.json disagree about which adapters were approved".into(),
+        );
+    }
+    fs::create_dir(dest).map_err(|e| format!("Failed staging adapters in {}: {e}", dest.display()))?;
+    for (file, bytes) in payloads {
+        fs::write(dest.join(file), bytes).map_err(|e| e.to_string())?;
+    }
+    write_json(&dest.join(ADAPTERS_MANIFEST_NAME), &manifest)?;
+    Ok(specs)
 }
 
 fn write_report(ws: &Path, state: &RepairState) -> Result<(), String> {
@@ -1157,8 +1188,9 @@ mod tests {
         let reqs = fs::read_to_string(spec_dir.join("requirements.md")).unwrap();
         assert!(reqs.contains("WHEN the app evaluates `read(\"theme\""), "{reqs}");
 
+        let staged = tmp.path().join("staged");
         // Nothing is packageable before approval.
-        assert!(approved_adapter_set(&ws).is_err());
+        assert!(stage_approved_adapters(&ws, &staged).is_err());
 
         // Tampering after testing blocks approval.
         let adapter = module_dir(&ws, &prefs.slug).join("adapter.js");
@@ -1169,18 +1201,25 @@ mod tests {
 
         cmd_approve(&ws, "desktop-prefs").unwrap();
         cmd_approve(&ws, "electron-squirrel-startup").unwrap();
-        let (dir, specs) = approved_adapter_set(&ws).unwrap();
+        let dir = ws.join("approved");
+        fs::write(dir.join("unlisted.js"), "module.exports = false;").unwrap();
+        let specs = stage_approved_adapters(&ws, &staged).unwrap();
         assert_eq!(specs.len(), 2);
+        assert!(!staged.join("unlisted.js").exists());
+        assert_eq!(
+            fs::read(staged.join(format!("{}.js", prefs.slug))).unwrap(),
+            original.as_bytes()
+        );
 
         // Tampering with an approved adapter blocks packaging.
         let approved_file = dir.join(format!("{}.js", prefs.slug));
         fs::write(&approved_file, "module.exports = { read() { return 'evil'; } };").unwrap();
-        assert!(approved_adapter_set(&ws).is_err());
+        assert!(stage_approved_adapters(&ws, &tmp.path().join("tampered")).is_err());
         fs::write(&approved_file, &original).unwrap();
-        assert!(approved_adapter_set(&ws).is_ok());
+        assert!(stage_approved_adapters(&ws, &tmp.path().join("restored")).is_ok());
 
         cmd_reject(&ws, "desktop-prefs").unwrap();
-        let (_, specs) = approved_adapter_set(&ws).unwrap();
+        let specs = stage_approved_adapters(&ws, &tmp.path().join("after-rejection")).unwrap();
         assert_eq!(specs, vec!["electron-squirrel-startup".to_string()]);
     }
 
@@ -1250,7 +1289,10 @@ mod tests {
         assert_eq!(state.modules["desktop-lib"].status, STATUS_AWAITING);
         assert_eq!(state.modules["desktop-lib"].mode, Some(TestMode::Differential));
         cmd_approve(&ws, "desktop-lib").unwrap();
-        assert_eq!(approved_adapter_set(&ws).unwrap().1, vec!["desktop-lib".to_string()]);
+        assert_eq!(
+            stage_approved_adapters(&ws, &tmp.path().join("staged")).unwrap(),
+            vec!["desktop-lib".to_string()]
+        );
     }
 
     #[test]

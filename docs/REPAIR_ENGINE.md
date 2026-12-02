@@ -50,10 +50,10 @@ electron2apk repair pull -o device-gaps.json [--device <serial>] [--clear]
 ```bash
 electron2apk repair run path/to/MyApp.asar \
   --workspace e2a-repair \
-  --workload e2a-workload.json \   # optional IPC replay
-  --gaps device-gaps.json \        # optional device evidence (repeatable)
+  --workload e2a-workload.json \
+  --gaps device-gaps.json \
   --reference-dir path/with/node_modules \
-  --generator builtin              # or an external command, see below
+  --generator builtin
 ```
 
 1. **Launch application.** The app is staged and its main process boots on the host inside the

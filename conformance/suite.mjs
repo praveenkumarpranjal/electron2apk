@@ -65,10 +65,10 @@ runSync('path', 'resolve relative from root', () => path.posix.resolve('/base', 
 
 // 3. URL (4 vectors)
 runSync('url', 'pathToFileURL -> fileURLToPath roundtrip', () => {
-  const u = url.pathToFileURL('/tmp/hello world/diagram.drawio');
-  return [u.href, url.fileURLToPath(u.href)];
+  const u = url.pathToFileURL('/tmp/hello world/diagram.drawio', { windows: false });
+  return [u.href, url.fileURLToPath(u.href, { windows: false })];
 });
-runSync('url', 'fileURLToPath percent decoding', () => url.fileURLToPath('file:///a/b%20c/test%231.txt'));
+runSync('url', 'fileURLToPath percent decoding', () => url.fileURLToPath('file:///a/b%20c/test%231.txt', { windows: false }));
 runSync('url', 'url.format file pathname', () => url.format({ protocol: 'file:', slashes: true, pathname: '/app/index.html' }));
 runSync('url', 'url.format query object', () => url.format({ protocol: 'https:', slashes: true, pathname: 'app/index.html', query: { dev: '1', mode: 'dark' } }));
 

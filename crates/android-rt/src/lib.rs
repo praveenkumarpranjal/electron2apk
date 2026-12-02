@@ -2,8 +2,9 @@ mod adapters;
 mod bootstrap;
 mod engine;
 pub mod gaps;
+mod ipc_policy;
 mod module_loader;
-#[cfg(feature = "pty")]
+#[cfg(all(feature = "pty", unix))]
 mod pty;
 pub mod session;
 
@@ -109,12 +110,12 @@ enum RuntimeCmd {
         channel: String,
         args_json: String,
     },
-    #[cfg(feature = "pty")]
+    #[cfg(all(feature = "pty", unix))]
     PtyData {
         id: u32,
         data: String,
     },
-    #[cfg(feature = "pty")]
+    #[cfg(all(feature = "pty", unix))]
     PtyExit {
         id: u32,
         exit_code: i32,
@@ -148,6 +149,7 @@ struct WorkerState {
     app_name: String,
     app_version: String,
     allowed_caps: HashSet<String>,
+    ipc_policy: Option<ipc_policy::IpcPolicy>,
     window_cfg: WindowConfig,
     clipboard_text: String,
     pending_ipc: HashMap<u64, mpsc::Sender<IpcResponse>>,
@@ -257,31 +259,53 @@ fn validate_ipc_channel(channel: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn normalize_path(base: &Path, input: &str) -> Result<PathBuf, String> {
-    let raw = Path::new(input);
-    let mut joined = if raw.is_absolute() {
-        PathBuf::new()
-    } else {
-        base.to_path_buf()
-    };
+fn allow_app_ipc(channel: &str, direction: ipc_policy::Direction) -> bool {
+    validate_ipc_channel(channel).is_ok()
+        && !channel.starts_with("__e2a:")
+        && with_state(|state| {
+            state.ipc_policy.as_ref().is_none_or(|policy| policy.allows(direction, channel))
+        })
+}
 
-    for comp in raw.components() {
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut joined = PathBuf::new();
+    for comp in path.components() {
         match comp {
-            Component::RootDir => joined.push("/"),
-            Component::Normal(p) => joined.push(p),
             Component::CurDir => {}
             Component::ParentDir => {
                 joined.pop();
             }
-            Component::Prefix(_) => {}
+            #[cfg(windows)]
+            Component::Prefix(prefix) => match prefix.kind() {
+                std::path::Prefix::VerbatimDisk(drive) => {
+                    joined.push(format!("{}:", char::from(drive)));
+                }
+                std::path::Prefix::VerbatimUNC(server, share) => {
+                    let mut root = std::ffi::OsString::from(r"\\");
+                    root.push(server);
+                    root.push(r"\");
+                    root.push(share);
+                    joined.push(root);
+                }
+                _ => joined.push(prefix.as_os_str()),
+            },
+            _ => joined.push(comp.as_os_str()),
         }
     }
+    joined
+}
 
-    Ok(joined)
+fn path_for_js(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text.into_owned()
+    }
 }
 
 fn resolve_sandbox_path(state: &WorkerState, input: &str) -> Result<PathBuf, String> {
-    let resolved = normalize_path(&state.app_dir, input)?;
+    let resolved = normalize_path(&state.app_dir.join(input));
     let allowed_roots = [
         &state.files_dir,
         &state.cache_dir,
@@ -637,18 +661,19 @@ fn host_os_info(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<
         .unwrap_or(8);
     let (homedir, tmpdir, app_name, app_version, app_dir, user_data, docs_dir) = with_state(|s| {
         (
-            s.files_dir.to_string_lossy().into_owned(),
-            s.cache_dir.to_string_lossy().into_owned(),
+            path_for_js(&s.files_dir),
+            path_for_js(&s.cache_dir),
             s.app_name.clone(),
             s.app_version.clone(),
-            s.app_dir.to_string_lossy().into_owned(),
-            s.user_data_dir.to_string_lossy().into_owned(),
-            s.docs_dir.to_string_lossy().into_owned(),
+            path_for_js(&s.app_dir),
+            path_for_js(&s.user_data_dir),
+            path_for_js(&s.docs_dir),
         )
     });
 
     let info = serde_json::json!({
         "platform": "android",
+        "windowsHost": cfg!(windows),
         "arch": "arm64",
         "release": release,
         "totalmem": totalmem,
@@ -700,6 +725,7 @@ fn host_set_window_config(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> J
                     s.window_cfg.background_color = bg.to_string();
                 }
             }
+            let app_prefix = format!("{}/", path_for_js(&s.app_dir));
             if let Some(entry) = val.get("entryHtml").and_then(|v| v.as_str()) {
                 if !entry.is_empty() {
                     let (raw_path, query) = match entry.split_once('?') {
@@ -708,9 +734,15 @@ fn host_set_window_config(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> J
                     };
                     let decoded =
                         percent_decode(raw_path.strip_prefix("file://").unwrap_or(raw_path));
-                    let app_prefix = format!("{}/", s.app_dir.display());
                     let clean = decoded
                         .strip_prefix(&app_prefix)
+                        .or_else(|| {
+                            if cfg!(windows) {
+                                decoded.strip_prefix('/').and_then(|p| p.strip_prefix(&app_prefix))
+                            } else {
+                                None
+                            }
+                        })
                         .unwrap_or(&decoded)
                         .trim_start_matches("./")
                         .trim_start_matches('/')
@@ -723,7 +755,6 @@ fn host_set_window_config(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> J
             }
             if let Some(preload) = val.get("preloadScript").and_then(|v| v.as_str()) {
                 if !preload.is_empty() {
-                    let app_prefix = format!("{}/", s.app_dir.display());
                     let clean = preload
                         .strip_prefix(&app_prefix)
                         .unwrap_or(preload)
@@ -750,6 +781,9 @@ fn host_push_renderer_event(
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let channel = arg_str(args, 0, ctx)?;
+    if channel != "__e2a:openExternal" && !allow_app_ipc(&channel, ipc_policy::Direction::Receive) {
+        return Ok(JsValue::from(false));
+    }
     let args_json = arg_str(args, 1, ctx)?;
     let parsed: serde_json::Value =
         serde_json::from_str(&args_json).unwrap_or(serde_json::json!([]));
@@ -1097,7 +1131,7 @@ fn host_dialog_save(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
     Ok(JsValue::from(js_string!(out_json)))
 }
 
-#[cfg(feature = "pty")]
+#[cfg(all(feature = "pty", unix))]
 fn host_pty_spawn(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     require_cap("pty").map_err(js_err)?;
     let shell = arg_str(args, 0, ctx)?;
@@ -1147,14 +1181,21 @@ fn host_pty_spawn(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
     Ok(JsValue::from(js_string!(out)))
 }
 
-#[cfg(not(feature = "pty"))]
-fn host_pty_spawn(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Err(js_err(
-        "Feature 'pty' was stripped at compile time via --specialize",
-    ))
+#[cfg(not(all(feature = "pty", unix)))]
+fn pty_unavailable() -> JsError {
+    js_err(if cfg!(unix) {
+        "Feature 'pty' was stripped at compile time via --specialize"
+    } else {
+        "The PTY adapter requires Android or a Unix host"
+    })
 }
 
-#[cfg(feature = "pty")]
+#[cfg(not(all(feature = "pty", unix)))]
+fn host_pty_spawn(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Err(pty_unavailable())
+}
+
+#[cfg(all(feature = "pty", unix))]
 fn host_pty_write(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     require_cap("pty").map_err(js_err)?;
     let id = args.get_or_undefined(0).to_number(ctx)? as u32;
@@ -1163,14 +1204,12 @@ fn host_pty_write(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
     Ok(JsValue::from(true))
 }
 
-#[cfg(not(feature = "pty"))]
+#[cfg(not(all(feature = "pty", unix)))]
 fn host_pty_write(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Err(js_err(
-        "Feature 'pty' was stripped at compile time via --specialize",
-    ))
+    Err(pty_unavailable())
 }
 
-#[cfg(feature = "pty")]
+#[cfg(all(feature = "pty", unix))]
 fn host_pty_resize(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     require_cap("pty").map_err(js_err)?;
     let id = args.get_or_undefined(0).to_number(ctx)? as u32;
@@ -1180,14 +1219,12 @@ fn host_pty_resize(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
     Ok(JsValue::from(true))
 }
 
-#[cfg(not(feature = "pty"))]
+#[cfg(not(all(feature = "pty", unix)))]
 fn host_pty_resize(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Err(js_err(
-        "Feature 'pty' was stripped at compile time via --specialize",
-    ))
+    Err(pty_unavailable())
 }
 
-#[cfg(feature = "pty")]
+#[cfg(all(feature = "pty", unix))]
 fn host_pty_kill(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     require_cap("pty").map_err(js_err)?;
     let id = args.get_or_undefined(0).to_number(ctx)? as u32;
@@ -1195,11 +1232,9 @@ fn host_pty_kill(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<J
     Ok(JsValue::from(true))
 }
 
-#[cfg(not(feature = "pty"))]
+#[cfg(not(all(feature = "pty", unix)))]
 fn host_pty_kill(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Err(js_err(
-        "Feature 'pty' was stripped at compile time via --specialize",
-    ))
+    Err(pty_unavailable())
 }
 
 fn register_host_bindings(ctx: &mut Context) -> JsResult<()> {
@@ -1286,6 +1321,9 @@ impl JsMainEngine for BoaMainEngine {
         app_version: String,
         allowed_caps_json: String,
     ) -> WindowConfig {
+        let files_dir = normalize_path(&files_dir);
+        let cache_dir = normalize_path(&cache_dir);
+        let app_dir = normalize_path(&app_dir);
         let user_data_dir = files_dir.join("userData");
         let docs_dir = files_dir.join("documents");
         let _ = fs::create_dir_all(&user_data_dir);
@@ -1310,6 +1348,7 @@ impl JsMainEngine for BoaMainEngine {
         let mut extra_allowed_roots = Vec::new();
         for dir in [&files_dir, &cache_dir, &app_dir, &user_data_dir, &docs_dir] {
             if let Ok(canon) = fs::canonicalize(dir) {
+                let canon = normalize_path(&canon);
                 if canon != *dir && !extra_allowed_roots.contains(&canon) {
                     extra_allowed_roots.push(canon);
                 }
@@ -1326,6 +1365,7 @@ impl JsMainEngine for BoaMainEngine {
             s.app_name = app_name;
             s.app_version = app_version;
             s.allowed_caps = allowed_caps;
+            s.ipc_policy = ipc_policy::load(&app_dir);
             s.window_cfg = init_cfg;
             s.timers.clear();
             s.compat_gaps.clear();
@@ -1363,12 +1403,8 @@ impl JsMainEngine for BoaMainEngine {
                 })
                 .unwrap_or(false);
 
-            let main_dir = main_full
-                .parent()
-                .unwrap_or(&app_dir)
-                .to_string_lossy()
-                .into_owned();
-            let main_file = main_full.to_string_lossy().into_owned();
+            let main_dir = path_for_js(main_full.parent().unwrap_or(&app_dir));
+            let main_file = path_for_js(&main_full);
 
             let setup_globals = format!(
                 "globalThis.__dirname = {}; globalThis.__filename = {}; globalThis.__e2aMainRequire = globalThis.__e2aMakeRequire(globalThis.__dirname);",
@@ -1425,6 +1461,14 @@ impl JsMainEngine for BoaMainEngine {
     }
 
     fn invoke_ipc(&mut self, channel: String, args_json: String) -> IpcResponse {
+        if !allow_app_ipc(&channel, ipc_policy::Direction::Invoke) {
+            return IpcResponse {
+                ok: false,
+                data: serde_json::Value::Null,
+                error: Some("IPC channel is not allowed".into()),
+                duration_us: 0,
+            };
+        }
         let Some(ref mut ctx) = self.ctx else {
             return IpcResponse {
                 ok: false,
@@ -1479,6 +1523,9 @@ impl JsMainEngine for BoaMainEngine {
     }
 
     fn send_ipc(&mut self, channel: String, args_json: String) {
+        if channel != "__e2a:did-finish-load" && !allow_app_ipc(&channel, ipc_policy::Direction::Send) {
+            return;
+        }
         if let Some(ref mut ctx) = self.ctx {
             let call_js = format!(
                 "globalThis.__e2aSend({}, {});",
@@ -1506,6 +1553,7 @@ impl JsMainEngine for BoaMainEngine {
         }
     }
 
+    #[cfg(all(feature = "pty", unix))]
     fn on_pty_data(&mut self, id: u32, data: String) {
         if let Some(ref mut ctx) = self.ctx {
             let call_js = format!(
@@ -1517,6 +1565,7 @@ impl JsMainEngine for BoaMainEngine {
         }
     }
 
+    #[cfg(all(feature = "pty", unix))]
     fn on_pty_exit(&mut self, id: u32, exit_code: i32) {
         if let Some(ref mut ctx) = self.ctx {
             let call_js =
@@ -1584,6 +1633,7 @@ fn run_worker_loop(
             app_name: String::new(),
             app_version: String::new(),
             allowed_caps: HashSet::new(),
+            ipc_policy: None,
             window_cfg: WindowConfig {
                 ok: false,
                 title: String::new(),
@@ -1662,11 +1712,11 @@ fn run_worker_loop(
             RuntimeCmd::SendIpc { channel, args_json } => {
                 engine.send_ipc(channel, args_json);
             }
-            #[cfg(feature = "pty")]
+            #[cfg(all(feature = "pty", unix))]
             RuntimeCmd::PtyData { id, data } => {
                 engine.on_pty_data(id, data);
             }
-            #[cfg(feature = "pty")]
+            #[cfg(all(feature = "pty", unix))]
             RuntimeCmd::PtyExit { id, exit_code } => {
                 engine.on_pty_exit(id, exit_code);
             }
@@ -1689,6 +1739,7 @@ fn install_isolated_worker_state(files_dir: &Path, cache_dir: &Path, app_dir: &P
             app_name: app_name.to_string(),
             app_version: env!("CARGO_PKG_VERSION").into(),
             allowed_caps: HashSet::new(),
+            ipc_policy: None,
             window_cfg: WindowConfig {
                 ok: true,
                 title: app_name.to_string(),
@@ -2072,7 +2123,7 @@ pub extern "C" fn __e2a_rt_marker_v1() -> u32 {
     1
 }
 
-#[cfg(feature = "pty")]
+#[cfg(all(feature = "pty", unix))]
 #[no_mangle]
 pub extern "C" fn __e2a_cap_pty() -> u32 {
     1
@@ -2109,6 +2160,59 @@ pub extern "system" fn Java_dev_electron2apk_runtime_RustBridge_nativeGetTelemet
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packaged_ipc_policy_enforces_exact_direction_and_reserves_internal_events() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("app");
+        fs::create_dir(&app).unwrap();
+        fs::write(
+            app.join("e2a-ipc-policy.json"),
+            r#"{"schema":"e2a.ipc/v1","allowList":{"invoke":["read"],"send":["write"],"receive":["updated"]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            app.join("main.cjs"),
+            r#"
+                const {ipcMain, BrowserWindow} = require('electron');
+                const win = new BrowserWindow();
+                let value = 0;
+                const write = (_, n) => {
+                    value = n;
+                    win.webContents.send('updated', n);
+                    win.webContents.send('unlisted', n);
+                };
+                ipcMain.on('write', write);
+                ipcMain.on('read', write);
+                ipcMain.handle('read', () => value);
+                ipcMain.handle('write', () => 999);
+                ipcMain.handle('__e2a:did-finish-load', () => 999);
+                win.webContents.on('did-finish-load', () => { value = 3; });
+            "#,
+        )
+        .unwrap();
+        let files = temp.path().join("files");
+        let cache = temp.path().join("cache");
+        install_isolated_worker_state(&files, &cache, &app, "policy-test");
+        let mut engine = BoaMainEngine::new();
+        let cfg = engine.init(
+            files, cache, app, "main.cjs".into(), "policy-test".into(), "1".into(), "[]".into(),
+        );
+        assert!(cfg.ok, "{:?}", cfg.error);
+        engine.send_ipc("read".into(), "[4]".into());
+        assert_eq!(engine.invoke_ipc("read".into(), "[]".into()).data, 0);
+        assert!(!engine.invoke_ipc("write".into(), "[]".into()).ok);
+        assert!(!engine.invoke_ipc("__e2a:did-finish-load".into(), "[]".into()).ok);
+        engine.send_ipc("write".into(), "[9]".into());
+        assert_eq!(engine.invoke_ipc("read".into(), "[]".into()).data, 9);
+        let events = with_state(|state| {
+            state.renderer_events.lock().unwrap().iter()
+                .map(|event| event.channel.clone()).collect::<Vec<_>>()
+        });
+        assert_eq!(events, vec!["updated"]);
+        engine.send_ipc("__e2a:did-finish-load".into(), "[]".into());
+        assert_eq!(engine.invoke_ipc("read".into(), "[]".into()).data, 3);
+    }
     use tempfile::tempdir;
 
     #[test]

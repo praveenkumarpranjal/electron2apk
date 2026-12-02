@@ -17,9 +17,11 @@ struct ConformanceCase {
 fn differential_conformance_matches_host_nodejs() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let suite_path = manifest_dir
-        .join("../../conformance/suite.mjs")
-        .canonicalize()
-        .expect("conformance/suite.mjs missing");
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root missing")
+        .join("conformance/suite.mjs");
+    assert!(suite_path.is_file(), "conformance/suite.mjs missing");
 
     let node_bin = if Path::new("/opt/homebrew/bin/node").is_file() {
         "/opt/homebrew/bin/node"

@@ -26,4 +26,4 @@ sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
 walkdir = "2"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.8", default-features = false, features = ["deflate"] }

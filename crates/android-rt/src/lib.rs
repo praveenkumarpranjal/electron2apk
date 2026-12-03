@@ -408,9 +408,9 @@ fn host_write_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
     let content = arg_str(args, 1, ctx)?;
     let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| js_err(e.to_string()))?;
+        fs::create_dir_all(parent).map_err(|e| js_err(fs_error(&e)))?;
     }
-    fs::write(&path, content.as_bytes()).map_err(|e| js_err(e.to_string()))?;
+    fs::write(&path, content.as_bytes()).map_err(|e| js_err(fs_error(&e)))?;
     adapters::sync_saf_path(&path.to_string_lossy()).map_err(js_err)?;
     Ok(JsValue::from(true))
 }
@@ -423,9 +423,9 @@ fn host_write_file_b64(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
         .map_err(|e| js_err(format!("writeFileB64 decode error: {e}")))?;
     let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| js_err(e.to_string()))?;
+        fs::create_dir_all(parent).map_err(|e| js_err(fs_error(&e)))?;
     }
-    fs::write(&path, &bytes).map_err(|e| js_err(e.to_string()))?;
+    fs::write(&path, &bytes).map_err(|e| js_err(fs_error(&e)))?;
     adapters::sync_saf_path(&path.to_string_lossy()).map_err(js_err)?;
     Ok(JsValue::from(true))
 }
@@ -435,15 +435,15 @@ fn host_append_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
     let content = arg_str(args, 1, ctx)?;
     let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| js_err(e.to_string()))?;
+        fs::create_dir_all(parent).map_err(|e| js_err(fs_error(&e)))?;
     }
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
-        .map_err(|e| js_err(e.to_string()))?;
+        .map_err(|e| js_err(fs_error(&e)))?;
     f.write_all(content.as_bytes())
-        .map_err(|e| js_err(e.to_string()))?;
+        .map_err(|e| js_err(fs_error(&e)))?;
     adapters::sync_saf_path(&path.to_string_lossy()).map_err(js_err)?;
     Ok(JsValue::from(true))
 }
@@ -465,9 +465,9 @@ fn host_rename(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
         )));
     }
     if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent).map_err(|e| js_err(e.to_string()))?;
+        fs::create_dir_all(parent).map_err(|e| js_err(fs_error(&e)))?;
     }
-    fs::rename(&src, &dst).map_err(|e| js_err(e.to_string()))?;
+    fs::rename(&src, &dst).map_err(|e| js_err(fs_error(&e)))?;
     adapters::sync_saf_path(&dst.to_string_lossy()).map_err(js_err)?;
     Ok(JsValue::from(true))
 }
@@ -483,9 +483,9 @@ fn host_copy_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
     })
     .map_err(js_err)?;
     if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent).map_err(|e| js_err(e.to_string()))?;
+        fs::create_dir_all(parent).map_err(|e| js_err(fs_error(&e)))?;
     }
-    fs::copy(&src, &dst).map_err(|e| js_err(e.to_string()))?;
+    fs::copy(&src, &dst).map_err(|e| js_err(fs_error(&e)))?;
     adapters::sync_saf_path(&dst.to_string_lossy()).map_err(js_err)?;
     Ok(JsValue::from(true))
 }

@@ -196,13 +196,21 @@ pub fn resolve_input(input: &Path) -> Result<(ElectronInputKind, PathBuf, Option
     )))
 }
 
+fn hdiutil_bin() -> &'static str {
+    if Path::new("/usr/bin/hdiutil").is_file() {
+        "/usr/bin/hdiutil"
+    } else {
+        "hdiutil"
+    }
+}
+
 struct DmgMountGuard {
     mount_point: PathBuf,
 }
 
 impl Drop for DmgMountGuard {
     fn drop(&mut self) {
-        let _ = Command::new("hdiutil")
+        let _ = Command::new(hdiutil_bin())
             .args(["detach", &self.mount_point.to_string_lossy(), "-force"])
             .output();
         let _ = fs::remove_dir_all(&self.mount_point);
@@ -232,7 +240,7 @@ fn stage_dmg(dmg_path: &Path, stage_dir: &Path) -> Result<(usize, u64, Option<u6
     let mount_point = std::env::temp_dir().join(format!("e2a-dmg-{}-{stamp}", std::process::id()));
     fs::create_dir_all(&mount_point)?;
 
-    let out = Command::new("hdiutil")
+    let out = Command::new(hdiutil_bin())
         .args([
             "attach",
             "-nobrowse",
@@ -314,7 +322,10 @@ fn stage_zip(zip_path: &Path, stage_dir: &Path) -> Result<(usize, u64, Option<u6
         let entry = archive
             .by_index(i)
             .map_err(|e| AsarError::InvalidArchive(e.to_string()))?;
-        let name = entry.name().replace('\\', "/");
+        let name = entry
+            .name()
+            .map_err(|e| AsarError::InvalidArchive(e.to_string()))?
+            .replace('\\', "/");
         if name.ends_with("Contents/Resources/app.asar")
             || name.ends_with("resources/app.asar")
             || name == "app.asar"
@@ -353,7 +364,10 @@ fn stage_zip(zip_path: &Path, stage_dir: &Path) -> Result<(usize, u64, Option<u6
             if entry.is_dir() {
                 continue;
             }
-            let name = entry.name().replace('\\', "/");
+            let name = entry
+            .name()
+            .map_err(|e| AsarError::InvalidArchive(e.to_string()))?
+            .replace('\\', "/");
             if let Some(rel) = name.strip_prefix(&unpacked_prefix) {
                 if let Some(clean) = sanitize_zip_rel(rel) {
                     let target = tmp_asar_dir.join("app.asar.unpacked").join(clean);
@@ -386,7 +400,10 @@ fn stage_zip(zip_path: &Path, stage_dir: &Path) -> Result<(usize, u64, Option<u6
             if entry.is_dir() {
                 continue;
             }
-            let name = entry.name().replace('\\', "/");
+            let name = entry
+            .name()
+            .map_err(|e| AsarError::InvalidArchive(e.to_string()))?
+            .replace('\\', "/");
             if let Some(rel) = name.strip_prefix(&prefix) {
                 if let Some(clean) = sanitize_zip_rel(rel) {
                     let target = stage_dir.join(clean);

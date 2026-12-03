@@ -20,6 +20,7 @@
 pub mod generator;
 pub mod harness;
 pub mod kiro;
+pub mod registry;
 
 use asar_core::stage_input;
 use electron2apk_rt::session::{run_app_session, SessionReport, Workload};
@@ -66,6 +67,15 @@ pub struct ModuleState {
     #[serde(default)]
     pub policy: PolicyResult,
     pub updated_at: u64,
+    /// Times the candidate generator ran for this module in the latest repair run.
+    #[serde(default)]
+    pub generator_invocations: u32,
+    /// Wall-clock milliseconds the latest repair run spent on this module.
+    #[serde(default)]
+    pub repair_millis: u64,
+    /// Registry entry (id@version) reused instead of generating a candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_reuse: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -307,6 +317,12 @@ pub struct RunOptions {
     pub modules: Vec<String>,
     pub no_prompt: bool,
     pub force: bool,
+    /// Registry root to consult before generating candidates.
+    pub registry: Option<PathBuf>,
+    /// Approve a reused adapter automatically when it is differential-verified and passes here in differential mode.
+    pub registry_auto_approve: bool,
+    pub registry_android_api: u32,
+    pub registry_allow_unknown_version: bool,
 }
 
 fn group_by_module(gaps: &[CompatGap]) -> BTreeMap<String, Vec<CompatGap>> {
@@ -324,6 +340,8 @@ fn gap_modules(report: &SessionReport) -> BTreeSet<String> {
 struct ModuleOutcome {
     status: String,
     report: TestReport,
+    /// Confidence class of a reused registry entry, when one passed this application's tests.
+    reused: Option<registry::model::Confidence>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -334,8 +352,11 @@ fn repair_module(
     reference: &Reference,
     gen: &Generator,
     max_attempts: u32,
+    registry: Option<&registry::RunRegistry>,
     state: &mut RepairState,
 ) -> Result<ModuleOutcome, String> {
+    let started = std::time::Instant::now();
+    let mut generator_invocations = 0u32;
     let slug = slugify(spec);
     let mdir = module_dir(ws, &slug);
     fs::create_dir_all(&mdir).map_err(|e| e.to_string())?;
@@ -365,7 +386,27 @@ fn repair_module(
 
     let mut previous = None;
     let mut last: Option<(String, String, TestReport, PolicyResult)> = None;
-    for attempt in 1..=max_attempts.max(1) {
+
+    // Lazarus Registry: reuse a previously approved adapter only if it passes this
+    // application's own vectors. A failed reuse falls through to the generator.
+    let mut reused: Option<(String, registry::model::Confidence)> = None;
+    if let Some(rr) = registry {
+        if let Some(hit) = registry::try_reuse(
+            rr,
+            spec,
+            &slug,
+            &vectors,
+            &harness_path,
+            reference_pair.as_ref(),
+            &reference_note,
+            &mdir,
+        ) {
+            last = Some((hit.source, format!("registry:{}", hit.key), hit.report, hit.policy));
+            reused = Some((hit.key, hit.confidence));
+        }
+    }
+    let attempt_range = if reused.is_some() { 1..=0 } else { 1..=max_attempts.max(1) };
+    for attempt in attempt_range {
         let adir = mdir.join(format!("attempt-{attempt}"));
         fs::create_dir_all(&adir).map_err(|e| e.to_string())?;
         let out_path = adir.join("adapter.js");
@@ -387,6 +428,7 @@ fn repair_module(
         fs::write(&request_path, &request_json).map_err(|e| e.to_string())?;
         fs::write(&prompt_path, generator::render_prompt(&request)).map_err(|e| e.to_string())?;
 
+        generator_invocations += 1;
         let candidate = match gen {
             Generator::Builtin => Ok(generator::builtin_candidate(&request)),
             Generator::External(cmd) => {
@@ -463,6 +505,9 @@ fn repair_module(
             approved_sha256: prev_approved,
             policy,
             updated_at: now_secs(),
+            generator_invocations,
+            repair_millis: started.elapsed().as_millis() as u64,
+            registry_reuse: reused.as_ref().map(|(k, _)| k.clone()),
         },
     );
 
@@ -480,6 +525,7 @@ fn repair_module(
     Ok(ModuleOutcome {
         status: status.into(),
         report,
+        reused: reused.map(|(_, c)| c),
     })
 }
 
@@ -690,9 +736,44 @@ pub fn cmd_run(opts: &RunOptions) -> Result<(), String> {
     );
     println!("[4/5] Differential tests    : reference={} (base {})", reference.bin, reference.base_dir.display());
     let mut outcomes = Vec::new();
+    let run_registry = match &opts.registry {
+        Some(root) => Some(registry::RunRegistry {
+            registry: registry::Registry::open(root)?,
+            app_dir: staged.app_dir.clone(),
+            app_name: staged.manifest.product_name.clone(),
+            android_api: opts.registry_android_api,
+            allow_unknown_version: opts.registry_allow_unknown_version,
+            auto_approve: opts.registry_auto_approve,
+        }),
+        None => None,
+    };
+    if let Some(rr) = &run_registry {
+        println!("      registry            : {}", rr.registry.root().display());
+    }
     for (spec, gs) in &selected {
         println!("  • {spec}");
-        let outcome = repair_module(ws, spec, gs, &reference, &opts.generator, opts.max_attempts, &mut state)?;
+        let outcome = repair_module(
+            ws,
+            spec,
+            gs,
+            &reference,
+            &opts.generator,
+            opts.max_attempts,
+            run_registry.as_ref(),
+            &mut state,
+        )?;
+        // Auto-approval is limited to differential-verified registry entries that also passed
+        // in differential mode here. Contract-only reuse always waits for a developer.
+        if let (Some(rr), Some(conf)) = (&run_registry, outcome.reused) {
+            if rr.auto_approve
+                && outcome.status == STATUS_AWAITING
+                && conf == registry::model::Confidence::DifferentialVerified
+                && outcome.report.mode == TestMode::Differential
+            {
+                approve_in_state(ws, &mut state, spec)?;
+                println!("    auto-approved '{spec}' (--registry-auto-approve; differential-verified entry, differential here)");
+            }
+        }
         outcomes.push(((*spec).clone(), outcome));
         save_state(ws, &state)?;
     }
@@ -1160,6 +1241,10 @@ mod tests {
             modules: vec![],
             no_prompt: true,
             force: false,
+            registry: None,
+            registry_auto_approve: false,
+            registry_android_api: 26,
+            registry_allow_unknown_version: false,
         };
         cmd_run(&opts).unwrap();
 
@@ -1266,6 +1351,10 @@ mod tests {
             modules: vec![],
             no_prompt: true,
             force: false,
+            registry: None,
+            registry_auto_approve: false,
+            registry_android_api: 26,
+            registry_allow_unknown_version: false,
         })
         .unwrap();
 

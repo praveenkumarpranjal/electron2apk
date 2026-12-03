@@ -15,9 +15,11 @@ android-rt = { path = "../android-rt" }
 asar-core = { path = "../asar-core" }
 clap = { version = "4", features = ["derive"] }
 e2a-scan = { path = "../e2a-scan" }
+ed25519-dalek = "2"
 getrandom = "0.4"
 proptest = "1"
 qrcode = { version = "0.14", default-features = false }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

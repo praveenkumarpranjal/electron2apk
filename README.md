@@ -133,4 +133,4 @@ $e2a = '.\target\release\electron2apk.exe'
 | **VoltPad v0.4** (ESM + `node-pty` + `node:sqlite` + `keytar` + `zlib` + SAF) | `24.4 KB` `.asar` | `100%` coverage · `READY` | Full features (`4.13 MB` `.so`) | **`4.17 MB`** | `WebMessageChannel`, `jsIf: false`, `KeyInfo: TRUSTED_ENVIRONMENT`, live `/dev/ptmx` `sh` |
 | **Official Draw.io Desktop v32.7.4** | `378.59 MB` `.app` (`65.41 MB` extracted) | `93%` coverage (`18+8/28`) · `NEEDS_REVIEW` | `--features [zlib]` (`4.10 MB` `.so`) | **`32.79 MB`** | Full main-process boot (`src/main/electron.js`), `WebMessageChannel` + strict CSP, and verified Android SAF open → edit → save (grow & shrink) → force-stop → reopen persistence |
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/REPRODUCING_DRAWIO.md](docs/REPRODUCING_DRAWIO.md), and [conformance/REPORT.md](conformance/REPORT.md) for full reproduction steps and details.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md), [docs/REPRODUCING_DRAWIO.md](docs/REPRODUCING_DRAWIO.md), and [conformance/REPORT.md](conformance/REPORT.md) for full reproduction steps and details.

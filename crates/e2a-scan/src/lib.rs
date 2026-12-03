@@ -12,8 +12,8 @@ use walkdir::WalkDir;
 pub const IPC_POLICY_ASSET: &str = "e2a-ipc-policy.json";
 const MAX_DEPTH: usize = 16;
 const MAX_FILES: usize = 512;
-const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_TOTAL_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_TOTAL_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "camelCase")]
@@ -304,6 +304,18 @@ pub fn scan_app(app_dir: &Path, manifest: &AppManifest) -> io::Result<ScanReport
         false,
         main.clone(),
     )]);
+    if let Some(ref preload_rel) = manifest.preload_script {
+        let trimmed = preload_rel.trim();
+        if !trimmed.is_empty() {
+            queue.push_back((
+                root.clone(),
+                trimmed.to_string(),
+                0,
+                true,
+                main.clone(),
+            ));
+        }
+    }
 
     while let Some((base, name, depth, preload, location)) = queue.pop_front() {
         if depth > MAX_DEPTH || files.len() >= MAX_FILES || remaining_bytes == 0 {

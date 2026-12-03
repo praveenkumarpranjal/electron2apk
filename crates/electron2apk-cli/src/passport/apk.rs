@@ -113,7 +113,11 @@ pub fn inspect(path: &Path) -> Result<ApkFacts, String> {
     if zip.len() > MAX_ENTRIES {
         return Err(format!("APK has {} entries; the limit is {MAX_ENTRIES}", zip.len()));
     }
-    let mut names: Vec<String> = zip.file_names().map(String::from).collect();
+    let mut names: Vec<String> = zip
+        .file_names()
+        .map(|r| r.map(|s| s.into_owned()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     names.sort();
 
     let mut read = |name: &str| -> Result<Option<Vec<u8>>, String> {

@@ -13,7 +13,7 @@ pub const JS_BOOTSTRAP: &str = r#"
   function wrapHostError(err) {
     const e = err instanceof Error ? err : new Error(String(err));
     if (!e.code && e.message) {
-      const m = /^(ENOENT|EIO|EACCES|EPERM|EEXIST)\b/.exec(e.message);
+      const m = /^(ENOENT|EIO|EACCES|EPERM|EEXIST|EISDIR|ENOTDIR|ENOTEMPTY|EINVAL)\b/.exec(e.message);
       if (m) e.code = m[1];
     }
     return e;
@@ -845,6 +845,15 @@ pub const JS_BOOTSTRAP: &str = r#"
     },
     isReady: () => true,
     requestSingleInstanceLock: () => true,
+    hasSingleInstanceLock: () => true,
+    releaseSingleInstanceLock: () => {},
+    getSystemLocale: () => 'en-US',
+    getLocaleCountryCode: () => 'US',
+    isEmojiPanelSupported: () => false,
+    setLoginItemSettings: () => {},
+    getLoginItemSettings: () => ({ openAtLogin: false }),
+    focus: () => {},
+    hide: () => {},
     disableHardwareAcceleration: () => {},
     enableSandbox: () => {},
     commandLine: {
@@ -900,27 +909,70 @@ pub const JS_BOOTSTRAP: &str = r#"
       wc.isDestroyed = () => false;
       wc.setWindowOpenHandler = () => {};
       wc.executeJavaScript = async () => null;
+      wc.setZoomFactor = () => {};
+      wc.getZoomFactor = () => 1;
+      wc.reload = () => {};
+      wc.canGoBack = () => false;
+      wc.canGoForward = () => false;
+      wc.session = electronMod.session.defaultSession;
       this.webContents = wc;
     }
     loadFile(filePath) {
       windowCfg.entryHtml = String(filePath);
       __e2a.setWindowConfig(JSON.stringify(windowCfg));
+      setTimeout(() => {
+        this.emit('ready-to-show');
+        this.webContents.emit('did-finish-load');
+      }, 0);
       return Promise.resolve();
     }
     loadURL(u) {
-      windowCfg.entryHtml = String(u);
+      let s = String(u);
+      if (s.startsWith('file://')) {
+        let raw = s.slice('file://'.length);
+        try { raw = decodeURI(raw); } catch (_) {}
+        const prefix = String(osInfo.appDir || '').replace(/\/+$/, '') + '/';
+        if (prefix.length > 1 && raw.startsWith(prefix)) {
+          raw = raw.slice(prefix.length);
+        } else if (raw.startsWith('/')) {
+          raw = raw.slice(1);
+        }
+        s = raw;
+      }
+      windowCfg.entryHtml = s;
       __e2a.setWindowConfig(JSON.stringify(windowCfg));
+      setTimeout(() => {
+        this.emit('ready-to-show');
+        this.webContents.emit('did-finish-load');
+      }, 0);
       return Promise.resolve();
     }
     show() {}
+    hide() {}
+    focus() {}
+    blur() {}
+    center() {}
+    minimize() {}
+    restore() {}
     maximize() {}
     unmaximize() {}
     isMaximized() { return false; }
+    isMinimized() { return false; }
+    isVisible() { return true; }
     setFullScreen() {}
     isFullScreen() { return false; }
     getSize() { return [windowCfg.width, windowCfg.height]; }
+    setSize(w, h) { windowCfg.width = Number(w) || 1200; windowCfg.height = Number(h) || 800; }
+    getBounds() { return { x: 0, y: 0, width: windowCfg.width, height: windowCfg.height }; }
+    setBounds() {}
+    setMinimumSize() {}
+    setMaximumSize() {}
+    setResizable() {}
+    setTitle(t) { windowCfg.title = String(t); __e2a.setWindowConfig(JSON.stringify(windowCfg)); }
     getPosition() { return [0, 0]; }
     setMenuBarVisibility() {}
+    setMenu() {}
+    removeMenu() {}
     isDestroyed() { return false; }
     static getAllWindows() { return windows; }
     static getFocusedWindow() { return windows[0] || null; }
@@ -960,6 +1012,10 @@ pub const JS_BOOTSTRAP: &str = r#"
       if (!list) return;
       const i = list.indexOf(fn);
       if (i >= 0) list.splice(i, 1);
+    },
+    removeAllListeners: (channel) => {
+      if (channel === undefined) ipcListeners.clear();
+      else ipcListeners.delete(String(channel));
     },
   };
 
@@ -1103,10 +1159,22 @@ pub const JS_BOOTSTRAP: &str = r#"
     },
     protocol: {
       registerSchemesAsPrivileged: () => {},
+      registerFileProtocol: () => true,
+      registerStringProtocol: () => true,
+      registerBufferProtocol: () => true,
       handle: () => {},
     },
     nativeImage: {
-      createFromPath: () => ({ isEmpty: () => true }),
+      createFromPath: () => ({ isEmpty: () => true, resize: function () { return this; } }),
+      createFromDataURL: () => ({ isEmpty: () => true, resize: function () { return this; } }),
+      createEmpty: () => ({ isEmpty: () => true, resize: function () { return this; } }),
+    },
+    powerMonitor: new EventEmitter(),
+    autoUpdater,
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      encryptString: (s) => E2ABuffer.from(String(s ?? ''), 'utf8'),
+      decryptString: (b) => E2ABuffer.from(b).toString('utf8'),
     },
     nativeTheme: {
       shouldUseDarkColors: true,
@@ -1206,6 +1274,20 @@ pub const JS_BOOTSTRAP: &str = r#"
     'electron-context-menu': () => {},
     crc: { crc32: () => 0 },
     '@cantoo/pdf-lib': { PDFDocument: { load: async () => ({}) }, PDFHexString: {}, PDFName: {} },
+    process: globalThis.process,
+    'node:process': globalThis.process,
+    timers: { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout, setInterval: globalThis.setInterval, clearInterval: globalThis.clearInterval },
+    'node:timers': { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout, setInterval: globalThis.setInterval, clearInterval: globalThis.clearInterval },
+    'timers/promises': { setTimeout: (ms = 0, val) => new Promise((res) => globalThis.setTimeout(() => res(val), ms)) },
+    'node:timers/promises': { setTimeout: (ms = 0, val) => new Promise((res) => globalThis.setTimeout(() => res(val), ms)) },
+    assert: Object.assign((cond, msg) => { if (!cond) throw new Error(msg || 'AssertionError'); }, { ok: (cond, msg) => { if (!cond) throw new Error(msg || 'AssertionError'); } }),
+    'node:assert': Object.assign((cond, msg) => { if (!cond) throw new Error(msg || 'AssertionError'); }, { ok: (cond, msg) => { if (!cond) throw new Error(msg || 'AssertionError'); } }),
+    stream: { Stream: EventEmitter, Readable: EventEmitter, Writable: EventEmitter, Duplex: EventEmitter, Transform: EventEmitter, PassThrough: EventEmitter },
+    'node:stream': { Stream: EventEmitter, Readable: EventEmitter, Writable: EventEmitter, Duplex: EventEmitter, Transform: EventEmitter, PassThrough: EventEmitter },
+    querystring: { parse: (s) => Object.fromEntries(new URLSearchParams(String(s || ''))), stringify: (o) => new URLSearchParams(o || {}).toString() },
+    'node:querystring': { parse: (s) => Object.fromEntries(new URLSearchParams(String(s || ''))), stringify: (o) => new URLSearchParams(o || {}).toString() },
+    module: { createRequire: () => globalThis.require },
+    'node:module': { createRequire: () => globalThis.require },
   };
 
   globalThis.__e2aLoadCjsFile = (absPath) => {

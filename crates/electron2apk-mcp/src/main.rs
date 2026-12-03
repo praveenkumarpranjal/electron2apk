@@ -28,7 +28,20 @@ fn tools() -> Vec<Value> {
         tool("read_logcat", "Read redacted project diagnostics from ADB.", json!({"filter": {"type": "string", "maxLength": 128}, "lines": {"type": "integer", "minimum": 1, "maximum": 200}, "since": {"type": "string", "description": "ADB logcat timestamp MM-DD hh:mm:ss.mmm"}}), &[]),
         tool("list_gaps", "List gap module and symbol names without argument samples.", json!({"input": path}), &["input"]),
         tool("install_apk", "Install a workspace APK on the connected Android device.", json!({"input": path, "confirm": confirm}), &["input", "confirm"]),
+        tool("registry_search", "Search a Lazarus Registry inside the workspace by module name or API signature.", json!({"registry": path, "query": {"type": "string", "maxLength": 128}}), &["registry", "query"]),
+        tool("registry_verify", "Verify a registry entry (id or id@version): signature, source hash, policy gate, constraints, revocation. Read-only.", json!({"registry": path, "target": {"type": "string", "maxLength": 128}}), &["registry", "target"]),
+        tool("passport_verify", "Verify a TrustDNA passport against an APK. Trust comes only from the supplied registry; untrusted signers are never waived.", json!({"apk": path, "passport": path, "registry": path}), &["apk", "passport"]),
     ]
+}
+
+/// A short token made only of characters that are safe as one CLI argument. Rejects a leading
+/// `-` so a value can never be read as a flag.
+fn safe_token(value: &str) -> Result<&str, String> {
+    let ok = !value.is_empty()
+        && value.len() <= 128
+        && !value.starts_with('-')
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || "@._+/: -".contains(c) && c != '\\');
+    if ok { Ok(value) } else { Err("Value must be 1-128 characters of letters, digits and @._+/: and not start with '-'".into()) }
 }
 
 struct Workspace(PathBuf);
@@ -180,6 +193,42 @@ impl Workspace {
                 records.reverse();
                 return Ok(records.join("\n"));
             }
+            "registry_search" | "registry_verify" => {
+                let registry = self.existing(required("registry")?)?;
+                if !registry.join("registry.json").is_file() {
+                    return Err("Not a Lazarus Registry (registry.json missing)".into());
+                }
+                cmd = Command::new(self.cli()?);
+                cmd.arg("registry").arg("--root").arg(&registry);
+                if name == "registry_search" {
+                    cmd.arg("search").arg(safe_token(required("query")?)?);
+                } else {
+                    // No --quarantine: this tool never changes the registry.
+                    cmd.arg("verify").arg(safe_token(required("target")?)?);
+                }
+                return run_report(&mut cmd, &self.0, timeout);
+            }
+            "passport_verify" => {
+                let apk = self.existing(required("apk")?)?;
+                if !apk.is_file() {
+                    return Err("apk must be a workspace file".into());
+                }
+                let passport = self.existing(required("passport")?)?;
+                if !passport.is_file() {
+                    return Err("passport must be a workspace file".into());
+                }
+                cmd = Command::new(self.cli()?);
+                cmd.arg("passport").arg("verify").arg(&apk).arg(&passport);
+                if let Some(raw) = args.get("registry").and_then(Value::as_str) {
+                    let registry = self.existing(raw)?;
+                    if !registry.join("registry.json").is_file() {
+                        return Err("Not a Lazarus Registry (registry.json missing)".into());
+                    }
+                    cmd.arg("--registry").arg(registry);
+                }
+                timeout = Duration::from_secs(120);
+                return run_report(&mut cmd, &self.0, timeout);
+            }
             _ => return Err("Unknown tool".into()),
         }
         run(&mut cmd, &self.0, timeout)
@@ -248,7 +297,7 @@ fn capture(reader: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
     receive
 }
 
-fn run(cmd: &mut Command, root: &Path, timeout: Duration) -> Result<String, String> {
+fn run_inner(cmd: &mut Command, root: &Path, timeout: Duration) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), String> {
     let mut child = cmd.current_dir(root).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().map_err(|e| format!("Could not start tool: {e}"))?;
     let stdout = capture(child.stdout.take().ok_or("No stdout pipe")?);
@@ -265,6 +314,26 @@ fn run(cmd: &mut Command, root: &Path, timeout: Duration) -> Result<String, Stri
     };
     let out = stdout.recv_timeout(Duration::from_millis(500)).unwrap_or_default();
     let err = stderr.recv_timeout(Duration::from_millis(500)).unwrap_or_default();
+    Ok((status, out, err))
+}
+
+/// For read-only verification commands: stdout is the report, so return it on success AND on
+/// failure (as the error text). The workspace path is replaced in both cases.
+fn run_report(cmd: &mut Command, root: &Path, timeout: Duration) -> Result<String, String> {
+    let (status, out, err) = run_inner(cmd, root, timeout)?;
+    let shown = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace(&root.to_string_lossy().to_string(), "<workspace>");
+    if status.success() {
+        return Ok(shown(&out));
+    }
+    let mut text = shown(&out);
+    if text.trim().is_empty() {
+        text = shown(&err).lines().filter(|l| l.contains("rror")).take(4).collect::<Vec<_>>().join("\n");
+    }
+    Err(format!("verification failed ({status})\n{}", text.chars().take(4096).collect::<String>()))
+}
+
+fn run(cmd: &mut Command, root: &Path, timeout: Duration) -> Result<String, String> {
+    let (status, out, err) = run_inner(cmd, root, timeout)?;
     if status.success() {
         return String::from_utf8(out).map_err(|e| e.to_string());
     }
@@ -326,4 +395,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if size as u64 > MAX_REQUEST { break; }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_token_blocks_flags_and_path_tricks() {
+        for ok in ["desktop-prefs", "desktop-prefs@1.0.0", "@scope/pkg", "read(\"x\")".replace(['(', ')', '"'], "").as_str()] {
+            assert!(safe_token(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "-x", "--quarantine", "a\\b", "a;b", "a|b", "a$b", "a`b", "a\nb", "x\0y"] {
+            assert!(safe_token(bad).is_err(), "{bad:?}");
+        }
+        assert!(safe_token(&"a".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn verification_tools_are_read_only_and_closed_schemas() {
+        let all = tools();
+        for name in ["registry_search", "registry_verify", "passport_verify"] {
+            let t = all.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("{name} missing"));
+            assert_eq!(t["inputSchema"]["additionalProperties"], false, "{name}");
+            assert!(t["inputSchema"]["properties"].get("confirm").is_none(), "{name} must not need confirm: it changes nothing");
+            assert!(t["inputSchema"]["properties"].get("allow_untrusted").is_none(), "{name} must not waive trust");
+        }
+        for name in ["build_apk", "install_apk"] {
+            let t = all.iter().find(|t| t["name"] == name).unwrap();
+            assert!(t["inputSchema"]["required"].to_string().contains("confirm"), "{name} still requires confirm");
+        }
+    }
+
+    #[test]
+    fn workspace_rejects_paths_outside_the_root() {
+        let root = std::env::temp_dir().join(format!("e2a-mcp-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let ws = Workspace(root.clone());
+        assert!(ws.existing("..").is_err());
+        assert!(ws.existing("../../etc").is_err());
+        assert!(ws.call("registry_search", &json!({"registry": "..", "query": "x"})).is_err());
+        assert!(ws.call("passport_verify", &json!({"apk": "..", "passport": ".."})).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

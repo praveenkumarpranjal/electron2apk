@@ -461,7 +461,10 @@ fn assemble_apk(
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
         // Windows aapt2 can write backslashes within asset paths. Android indexes ZIP paths with '/'.
-        let name = entry.name().replace('\\', "/");
+        let name = entry
+            .name()
+            .map_err(|e| e.to_string())?
+            .replace('\\', "/");
         if entry.is_dir() {
             continue;
         }

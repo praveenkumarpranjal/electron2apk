@@ -20,7 +20,7 @@ zlib = ["dep:flate2"]
 heap-telemetry = []
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 boa_engine = "0.20"
 flate2 = { version = "1", optional = true }
 jni = "0.21"

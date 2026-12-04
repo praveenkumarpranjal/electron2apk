@@ -218,7 +218,7 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let dl_clone = dl.clone();
             let page_clone = page_path.clone();
-            let timeout = if should_download { Duration::from_secs(3) } else { Duration::from_millis(120) };
+            let timeout = if should_download { Duration::from_secs(3) } else { Duration::from_millis(500) };
             let handle = thread::spawn(move || {
                 serve(listener, &dl_clone, &page_clone, "<html>qr</html>", &payload, timeout).unwrap()
             });

@@ -197,8 +197,14 @@ ipcMain.handle('dev:check', async () => {
   const rows = db.prepare('SELECT * FROM kv').all();
   await keytar.setPassword('devtool', 'acct', 'pw');
   const pw = await keytar.getPassword('devtool', 'acct');
-  const term = pty.spawn('/bin/sh', ['-c', 'echo pty-ok'], {});
-  return { rows: rows.length, pw, pidOk: typeof term.pid === 'number' };
+  let pidOk = false;
+  let ptyError = null;
+  try {
+    const term = pty.spawn('/bin/sh', ['-c', 'echo pty-ok'], {});
+    return { rows: rows.length, pw, pidOk: typeof term.pid === 'number', ptyError: null };
+  } catch (e) {
+    return { rows: rows.length, pw, pidOk, ptyError: String(e && e.message || e) };
+  }
 });
 "#,
         )
@@ -222,7 +228,15 @@ ipcMain.handle('dev:check', async () => {
         assert!(rep.steps[0].ok, "dev:check failed: {:?}", rep.steps[0].error);
         assert_eq!(rep.steps[0].data["rows"], 1);
         assert_eq!(rep.steps[0].data["pw"], "pw");
-        assert_eq!(rep.steps[0].data["pidOk"], true);
+        if cfg!(unix) {
+            assert_eq!(rep.steps[0].data["pidOk"], true);
+        } else {
+            let err = rep.steps[0].data["ptyError"].as_str().unwrap_or("");
+            assert!(
+                err.contains("PTY adapter requires Android or a Unix host"),
+                "unexpected Windows PTY error: {err}"
+            );
+        }
     }
 
     // 5. Unsupported Native Addon App (verifies graceful gap recording without crash)

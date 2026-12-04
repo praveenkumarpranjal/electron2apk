@@ -1,0 +1,185 @@
+{
+ "label": "touch",
+ "apk": "dist/device/voltpad-touch.apk",
+ "apkSha256": "fc797f49dc806a011e99feb5862bb9ea08a4396a877ee1858dd57e2755c6b794",
+ "device": {
+  "model": "sdk_gphone64_arm64",
+  "android": "15",
+  "abi": "arm64-v8a",
+  "kind": "emulator",
+  "webview": "com.google.android.webview, 124.0.6367.219"
+ },
+ "sampledAt": "2026-12-04T11:53:59.019Z",
+ "runs": [
+  {
+   "run": 1,
+   "pid": "6652",
+   "renderer": "6676",
+   "totalTimeMs": 367,
+   "scenarios": {
+    "cold": {
+     "appPssKb": 76428,
+     "rendererPssKb": 46955,
+     "longFrames": [
+      {
+       "type": "long-animation-frame",
+       "d": 51,
+       "s": 111,
+       "scripts": []
+      }
+     ]
+    },
+    "idle": {
+     "appPssKb": 78056,
+     "rendererPssKb": 50732,
+     "windowMs": 15000,
+     "longFrames": []
+    },
+    "edit": {
+     "appPssKb": 79651,
+     "rendererPssKb": 54660,
+     "typedChars": 100,
+     "longFrames": []
+    },
+    "ipcBench": {
+     "appPssKb": 80760,
+     "rendererPssKb": 55188,
+     "result": "100 IPC round-trips completed in 349.4 ms (3.49 ms/call avg)",
+     "longFrames": [
+      {
+       "type": "long-animation-frame",
+       "d": 53,
+       "s": 26386,
+       "scripts": []
+      }
+     ]
+    }
+   },
+   "telemetry": {
+    "engine": "Rust + Boa TC39 ESM (WebMessageChannel)",
+    "vmRssKb": 217268,
+    "threads": 58,
+    "uptimeMs": 26836,
+    "ipcCount": 106,
+    "avgIpcUs": 1698,
+    "lastIpcUs": 524,
+    "totalIpcUs": 179990,
+    "compatGapsCount": 0,
+    "runtimeHeapBytes": 2633858,
+    "boaHeapBytes": 2624698,
+    "boaHeapSource": "boa-scope-attributed-allocator"
+   }
+  },
+  {
+   "run": 2,
+   "pid": "6843",
+   "renderer": "6867",
+   "totalTimeMs": 345,
+   "scenarios": {
+    "cold": {
+     "appPssKb": 76103,
+     "rendererPssKb": 46970,
+     "longFrames": [
+      {
+       "type": "long-animation-frame",
+       "d": 106,
+       "s": 43,
+       "scripts": []
+      }
+     ]
+    },
+    "idle": {
+     "appPssKb": 77180,
+     "rendererPssKb": 50740,
+     "windowMs": 15000,
+     "longFrames": []
+    },
+    "edit": {
+     "appPssKb": 79221,
+     "rendererPssKb": 54767,
+     "typedChars": 100,
+     "longFrames": []
+    },
+    "ipcBench": {
+     "appPssKb": 80723,
+     "rendererPssKb": 55339,
+     "result": "100 IPC round-trips completed in 263.5 ms (2.63 ms/call avg)",
+     "longFrames": []
+    }
+   },
+   "telemetry": {
+    "engine": "Rust + Boa TC39 ESM (WebMessageChannel)",
+    "vmRssKb": 216952,
+    "threads": 59,
+    "uptimeMs": 26737,
+    "ipcCount": 106,
+    "avgIpcUs": 1342,
+    "lastIpcUs": 603,
+    "totalIpcUs": 142268,
+    "compatGapsCount": 0,
+    "runtimeHeapBytes": 2633858,
+    "boaHeapBytes": 2624698,
+    "boaHeapSource": "boa-scope-attributed-allocator"
+   }
+  },
+  {
+   "run": 3,
+   "pid": "7004",
+   "renderer": "7031",
+   "totalTimeMs": 262,
+   "scenarios": {
+    "cold": {
+     "appPssKb": 76334,
+     "rendererPssKb": 46946,
+     "longFrames": [
+      {
+       "type": "long-animation-frame",
+       "d": 84,
+       "s": 64,
+       "scripts": []
+      }
+     ]
+    },
+    "idle": {
+     "appPssKb": 77751,
+     "rendererPssKb": 50715,
+     "windowMs": 15000,
+     "longFrames": []
+    },
+    "edit": {
+     "appPssKb": 79564,
+     "rendererPssKb": 54961,
+     "typedChars": 100,
+     "longFrames": []
+    },
+    "ipcBench": {
+     "appPssKb": 81186,
+     "rendererPssKb": 55461,
+     "result": "100 IPC round-trips completed in 270.0 ms (2.70 ms/call avg)",
+     "longFrames": [
+      {
+       "type": "long-animation-frame",
+       "d": 57,
+       "s": 26593,
+       "scripts": []
+      }
+     ]
+    }
+   },
+   "telemetry": {
+    "engine": "Rust + Boa TC39 ESM (WebMessageChannel)",
+    "vmRssKb": 217544,
+    "threads": 59,
+    "uptimeMs": 26915,
+    "ipcCount": 106,
+    "avgIpcUs": 1334,
+    "lastIpcUs": 653,
+    "totalIpcUs": 141480,
+    "compatGapsCount": 0,
+    "runtimeHeapBytes": 2638246,
+    "boaHeapBytes": 2629086,
+    "boaHeapSource": "boa-scope-attributed-allocator"
+   }
+  }
+ ]
+}

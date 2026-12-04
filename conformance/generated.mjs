@@ -49,6 +49,8 @@ for (let id = 0; id < cases.length; id++) {
     const folder = root + '/./nested//spare/../items/';
     fs.mkdirSync(folder, { recursive: true });
     const normal = path.join(root, 'nested', 'items');
+    fs.writeFileSync(path.join(normal, 'alpha.txt'), 'a');
+    fs.writeFileSync(path.join(normal, 'zeta.txt'), 'z');
     const target = path.join(normal, vector.name);
     const replacement = path.join(normal, 'replacement');
     const phases = [[vector.large, vector.fill], [vector.small, 17], [vector.medium, 197]];
@@ -59,7 +61,14 @@ for (let id = 0; id < cases.length; id++) {
     });
     fs.writeFileSync(replacement, Buffer.from(vector.bytes));
     fs.renameSync(replacement, target);
-    return { checkpoints, final: tree(root) };
+    const dirStat = fs.statSync(normal);
+    const orderedNames = fs.readdirSync(normal).slice().sort();
+    return {
+      checkpoints,
+      dirMeta: [dirStat.isDirectory(), !dirStat.isFile()],
+      orderedNames,
+      final: tree(root),
+    };
   });
   await observe(id, 'filesystemErrors', () => {
     const entry = path.join(root, 'ordinary');
@@ -68,7 +77,11 @@ for (let id = 0; id < cases.length; id++) {
       missing: code(() => fs.readFileSync(path.join(root, 'missing'))),
       exists: code(() => fs.mkdirSync(entry)),
       directory: code(() => fs.readFileSync(root)),
+      directoryUtf8: code(() => fs.readFileSync(root, 'utf8')),
+      writeDirectory: code(() => fs.writeFileSync(root, 'x')),
+      readdirFile: code(() => fs.readdirSync(entry)),
       parent: code(() => fs.readFileSync(path.join(entry, 'child'))),
+      statParent: code(() => fs.statSync(path.join(entry, 'child'))),
     };
   });
   await observe(id, 'sandboxContainment', () => {

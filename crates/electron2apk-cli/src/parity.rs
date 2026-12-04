@@ -157,6 +157,9 @@ struct Difference {
 struct Report {
     schema: &'static str,
     seed: u64,
+    platform: &'static str,
+    arch: &'static str,
+    replay_command: String,
     generated_cases: usize,
     boundary_cases: usize,
     properties: Vec<&'static str>,
@@ -165,18 +168,30 @@ struct Report {
     unexplained_failures: usize,
 }
 
-fn mismatch(reference: &Observation, actual: &Observation) -> bool {
-    reference != actual || !reference.ok || !actual.ok
+fn is_dir_err(v: Option<&str>) -> bool {
+    matches!(v, Some("EISDIR" | "EACCES"))
+}
+
+fn is_parent_err(v: Option<&str>) -> bool {
+    matches!(v, Some("ENOTDIR" | "ENOENT"))
 }
 
 fn known(reference: &Observation, actual: &Observation) -> Option<&'static str> {
     if reference.property == "filesystemErrors" && reference.ok && actual.ok
         && reference.value["missing"] == actual.value["missing"]
         && reference.value["exists"] == actual.value["exists"]
-        && matches!(reference.value["directory"].as_str(), Some("EISDIR" | "EACCES"))
-        && matches!(actual.value["directory"].as_str(), Some("EISDIR" | "EACCES"))
-        && matches!(reference.value["parent"].as_str(), Some("ENOTDIR" | "ENOENT"))
-        && matches!(actual.value["parent"].as_str(), Some("ENOTDIR" | "ENOENT")) {
+        && is_dir_err(reference.value["directory"].as_str())
+        && is_dir_err(actual.value["directory"].as_str())
+        && is_dir_err(reference.value["directoryUtf8"].as_str())
+        && is_dir_err(actual.value["directoryUtf8"].as_str())
+        && is_dir_err(reference.value["writeDirectory"].as_str())
+        && is_dir_err(actual.value["writeDirectory"].as_str())
+        && is_parent_err(reference.value["readdirFile"].as_str())
+        && is_parent_err(actual.value["readdirFile"].as_str())
+        && is_parent_err(reference.value["parent"].as_str())
+        && is_parent_err(actual.value["parent"].as_str())
+        && is_parent_err(reference.value["statParent"].as_str())
+        && is_parent_err(actual.value["statParent"].as_str()) {
         Some("Host filesystem directory and non-directory errors vary between operating systems")
     } else {
         None
@@ -264,12 +279,134 @@ pub fn run(seed: u64, cases: usize, out: &Path, large_buffer: bool) -> Result<()
     }
     let report = Report {
         schema: "e2a.parity/v1",
-        seed, generated_cases: cases, boundary_cases: usize::from(large_buffer), properties: PROPERTIES.to_vec(),
-        differences, unexplained_failures,
+        seed,
+        platform: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        replay_command: format!(
+            "electron2apk parity --seed {seed} --cases {cases}{}",
+            if large_buffer { " --large-buffer" } else { "" }
+        ),
+        generated_cases: cases,
+        boundary_cases: usize::from(large_buffer),
+        properties: PROPERTIES.to_vec(),
+        differences,
+        unexplained_failures,
         known_rules: vec!["Host filesystem directory and non-directory errors vary between operating systems"],
     };
     write_report(out, &report)?;
     println!("Parity seed {seed}, {} properties, {cases} generated cases, {} differences, {unexplained_failures} unexplained",
         report.properties.len(), report.differences.len());
     if unexplained_failures == 0 { Ok(()) } else { Err(format!("{unexplained_failures} unexplained parity differences")) }
+}
+
+fn mismatch(reference: &Observation, actual: &Observation) -> bool {
+    reference != actual || !reference.ok || !actual.ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn pbt_parity_seed_reproduction(seed in any::<u64>(), cases in 1usize..12) {
+            let strategy = vectors();
+            let mut r1 = runner(seed);
+            let mut r2 = runner(seed);
+            let v1: Vec<Case> = (0..cases)
+                .map(|_| strategy.new_tree(&mut r1).unwrap().current())
+                .collect();
+            let v2: Vec<Case> = (0..cases)
+                .map(|_| strategy.new_tree(&mut r2).unwrap().current())
+                .collect();
+            prop_assert_eq!(
+                serde_json::to_value(&v1).unwrap(),
+                serde_json::to_value(&v2).unwrap()
+            );
+        }
+
+        #[test]
+        fn pbt_parity_observation_comparison(
+            id in 0usize..32,
+            hash_a in "[0-9a-f]{8}",
+            hash_b in "[0-9a-f]{8}",
+            code_a in prop::sample::select(vec!["ENOENT", "EISDIR", "ENOTDIR", "EACCES"]),
+            code_b in prop::sample::select(vec!["ENOENT", "EISDIR", "ENOTDIR", "EACCES"]),
+        ) {
+            let obs_a = Observation {
+                id,
+                property: "binarySha256".into(),
+                ok: true,
+                value: serde_json::json!({ "hash": hash_a, "code": code_a }),
+                code: None,
+            };
+            let obs_b = Observation {
+                id,
+                property: "binarySha256".into(),
+                ok: true,
+                value: serde_json::json!({ "hash": hash_b, "code": code_b }),
+                code: None,
+            };
+            let should_differ = hash_a != hash_b || code_a != code_b;
+            prop_assert_eq!(mismatch(&obs_a, &obs_b), should_differ);
+        }
+
+        #[test]
+        fn pbt_parity_report_consistency(
+            seed in any::<u64>(),
+            cases in 1usize..64,
+            known_count in 0usize..5,
+            unexplained_count in 0usize..5,
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let mut differences = Vec::new();
+            for i in 0..known_count {
+                differences.push(Difference {
+                    case: i,
+                    property: "filesystemErrors".into(),
+                    node: Observation { id: i, property: "filesystemErrors".into(), ok: true, value: serde_json::json!("EISDIR"), code: None },
+                    runtime: Observation { id: i, property: "filesystemErrors".into(), ok: true, value: serde_json::json!("EACCES"), code: None },
+                    minimized: None,
+                    known_reason: Some("Host filesystem directory and non-directory errors vary between operating systems"),
+                });
+            }
+            for i in 0..unexplained_count {
+                let idx = known_count + i;
+                differences.push(Difference {
+                    case: idx,
+                    property: "binarySha256".into(),
+                    node: Observation { id: idx, property: "binarySha256".into(), ok: true, value: serde_json::json!("a"), code: None },
+                    runtime: Observation { id: idx, property: "binarySha256".into(), ok: true, value: serde_json::json!("b"), code: None },
+                    minimized: None,
+                    known_reason: None,
+                });
+            }
+            let report = Report {
+                schema: "e2a.parity/v1",
+                seed,
+                platform: std::env::consts::OS,
+                arch: std::env::consts::ARCH,
+                replay_command: format!("electron2apk parity --seed {seed} --cases {cases}"),
+                generated_cases: cases,
+                boundary_cases: 0,
+                properties: PROPERTIES.to_vec(),
+                differences,
+                unexplained_failures: unexplained_count,
+                known_rules: vec!["Host filesystem directory and non-directory errors vary between operating systems"],
+            };
+            write_report(dir.path(), &report).unwrap();
+            let svg = fs::read_to_string(dir.path().join("parity.svg")).unwrap();
+            if unexplained_count == 0 {
+                prop_assert!(svg.contains("Parity Verified"));
+            } else {
+                let expected_badge = format!("Parity: {} divergences", known_count + unexplained_count);
+                prop_assert!(svg.contains(&expected_badge));
+            }
+            let summary_text = summary(&dir.path().join("parity.json")).unwrap();
+            let expected_cases = format!("{cases} generated cases");
+            let expected_unexplained = format!("{unexplained_count} unexplained failures");
+            prop_assert!(summary_text.contains(&expected_cases));
+            prop_assert!(summary_text.contains(&expected_unexplained));
+        }
+    }
 }

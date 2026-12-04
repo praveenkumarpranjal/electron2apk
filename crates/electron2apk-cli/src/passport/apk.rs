@@ -10,7 +10,7 @@ use std::io::Read;
 use std::path::Path;
 
 const MAX_APK_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_ENTRIES: usize = 20_000;
+const MAX_ENTRIES: usize = 50_000;
 const MAX_ENTRY_READ: u64 = 128 * 1024 * 1024;
 const ADAPTER_DIR: &str = "assets/app/e2a-adapters/";
 
@@ -68,6 +68,10 @@ pub struct ApkFacts {
     pub permissions: Vec<String>,
     pub permissions_method: String,
     pub signing_certificate: Option<CertFact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apksigner_verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apksigner_detail: Option<String>,
     pub app_package_name: Option<String>,
     pub app_package_version: Option<String>,
     /// `dependencies` from the embedded `assets/app/package.json` (name to declared range).
@@ -181,20 +185,15 @@ pub fn inspect(path: &Path) -> Result<ApkFacts, String> {
     let touch_overlay_present = names.iter().any(|n| n == "assets/app/e2a-touch.js");
 
     let (permissions, permissions_method) = match read("AndroidManifest.xml")? {
-        Some(b) => match axml_strings(&b) {
-            Some(strings) => {
-                let set: BTreeSet<String> = strings
-                    .into_iter()
-                    .filter(|s| s.starts_with("android.permission.") || s.starts_with("com.android.") && s.contains(".permission."))
-                    .collect();
-                (
-                    set.into_iter().collect(),
-                    "string-pool scan of the binary AndroidManifest.xml (heuristic: lists permission-like strings, does not parse elements)".to_string(),
-                )
-            }
-            None => (vec![], "AndroidManifest.xml could not be parsed".into()),
-        },
+        Some(b) => axml_permissions(&b),
         None => (vec![], "AndroidManifest.xml missing".into()),
+    };
+
+    let has_classes_dex = names.iter().any(|n| n == "classes.dex");
+    let (apksigner_verified, apksigner_detail, apksigner_cert) = if has_classes_dex {
+        run_apksigner_verify(path)
+    } else {
+        (None, None, None)
     };
 
     let cert_entry = names
@@ -204,12 +203,18 @@ pub fn inspect(path: &Path) -> Result<ApkFacts, String> {
             u.starts_with("META-INF/") && (u.ends_with(".RSA") || u.ends_with(".DSA") || u.ends_with(".EC"))
         })
         .cloned();
-    let signing_certificate = match cert_entry {
-        Some(e) => read(&e)?.and_then(|b| pkcs7_first_cert_der(&b)).map(|cert| CertFact {
-            sha256: sha256_hex(&cert),
-            source: format!("{e} (certificate extracted from the v1 signature block; the APK signature itself was not validated)"),
+    let signing_certificate = match apksigner_cert {
+        Some(sha256) => Some(CertFact {
+            sha256,
+            source: "apksigner verify --print-certs (cryptographically verified APK signature)".into(),
         }),
-        None => None,
+        None => match cert_entry {
+            Some(e) => read(&e)?.and_then(|b| pkcs7_first_cert_der(&b)).map(|cert| CertFact {
+                sha256: sha256_hex(&cert),
+                source: format!("{e} (certificate extracted from the v1 signature block; apksigner did not validate)"),
+            }),
+            None => None,
+        },
     };
 
     let mut app_package_name = None;
@@ -268,6 +273,8 @@ pub fn inspect(path: &Path) -> Result<ApkFacts, String> {
         permissions,
         permissions_method,
         signing_certificate,
+        apksigner_verified,
+        apksigner_detail,
         app_package_name,
         app_package_version,
         declared_dependencies,
@@ -337,6 +344,134 @@ fn utf8_len(b: &[u8], p: usize) -> Option<(usize, usize)> {
     } else {
         Some((first, 1))
     }
+}
+
+/// Parse `<uses-permission>` and `<uses-permission-sdk-23>` elements directly from Android binary XML
+/// (`RES_XML_START_ELEMENT_TYPE = 0x0102` + `RES_XML_RESOURCE_MAP_TYPE = 0x0180`).
+/// Falls back to string-pool heuristic only if the AXML has zero element chunks (synthetic fixtures).
+pub fn axml_permissions(b: &[u8]) -> (Vec<String>, String) {
+    let Some(strings) = axml_strings(b) else {
+        return (vec![], "AndroidManifest.xml could not be parsed".into());
+    };
+    let Some(xml_hdr) = u16_at(b, 2).map(usize::from) else {
+        return (vec![], "AndroidManifest.xml truncated header".into());
+    };
+    let total_len = u32_at(b, 4).map(|v| (v as usize).min(b.len())).unwrap_or(b.len());
+    let mut pos = xml_hdr;
+    let mut res_ids: Vec<u32> = Vec::new();
+    let mut saw_elements = false;
+    let mut perms = BTreeSet::new();
+
+    while pos.checked_add(8).is_some_and(|end| end <= total_len) {
+        let Some(chunk_type) = u16_at(b, pos) else { break; };
+        let Some(hdr_size) = u16_at(b, pos + 2).map(usize::from) else { break; };
+        let Some(chunk_size) = u32_at(b, pos + 4).map(|v| v as usize) else { break; };
+        if chunk_size < 8 || hdr_size > chunk_size {
+            break;
+        }
+        let Some(next_pos) = pos.checked_add(chunk_size) else { break; };
+        if next_pos > total_len {
+            break;
+        }
+        match chunk_type {
+            0x0180 => {
+                // Resource map: array of u32 framework attribute resource IDs (0x01010003 = android:name)
+                let mut r = pos.saturating_add(hdr_size);
+                while r + 4 <= next_pos && res_ids.len() < 10_000 {
+                    if let Some(id) = u32_at(b, r) {
+                        res_ids.push(id);
+                    }
+                    r += 4;
+                }
+            }
+            0x0102 => {
+                // RES_XML_START_ELEMENT_TYPE
+                saw_elements = true;
+                if chunk_size >= 36 {
+                    let elem_name_idx = u32_at(b, pos + 20).unwrap_or(u32::MAX) as usize;
+                    let attr_start = usize::from(u16_at(b, pos + 24).unwrap_or(20));
+                    let attr_size = usize::from(u16_at(b, pos + 26).unwrap_or(20)).max(20);
+                    let attr_count = usize::from(u16_at(b, pos + 28).unwrap_or(0)).min(256);
+                    let tag_name = strings.get(elem_name_idx).map(String::as_str).unwrap_or("");
+                    if tag_name == "uses-permission" || tag_name == "uses-permission-sdk-23" {
+                        let base = pos.saturating_add(16).saturating_add(attr_start);
+                        for i in 0..attr_count {
+                            let Some(a) = base.checked_add(i.saturating_mul(attr_size)) else { break; };
+                            if a.saturating_add(20) > next_pos {
+                                break;
+                            }
+                            let attr_name_idx = u32_at(b, a + 4).unwrap_or(u32::MAX) as usize;
+                            let raw_val_idx = u32_at(b, a + 8).unwrap_or(u32::MAX) as usize;
+                            let data_type = *b.get(a + 15).unwrap_or(&0);
+                            let data_val = u32_at(b, a + 16).unwrap_or(u32::MAX) as usize;
+                            let is_android_name = res_ids.get(attr_name_idx) == Some(&0x0101_0003)
+                                || strings.get(attr_name_idx).map(String::as_str) == Some("name");
+                            if is_android_name {
+                                let resolved = strings
+                                    .get(raw_val_idx)
+                                    .or_else(|| (data_type == 0x03).then(|| strings.get(data_val)).flatten());
+                                if let Some(val) = resolved.filter(|s| !s.is_empty()) {
+                                    perms.insert(val.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        pos = next_pos;
+    }
+
+    if saw_elements {
+        (
+            perms.into_iter().collect(),
+            "element-level parse of binary AndroidManifest.xml (<uses-permission> and <uses-permission-sdk-23> android:name attributes)".into(),
+        )
+    } else {
+        let set: BTreeSet<String> = strings
+            .into_iter()
+            .filter(|s| s.starts_with("android.permission.") || s.starts_with("com.android.") && s.contains(".permission."))
+            .collect();
+        (
+            set.into_iter().collect(),
+            "string-pool fallback on synthetic AXML without element chunks".into(),
+        )
+    }
+}
+
+pub fn run_apksigner_verify(apk_path: &Path) -> (Option<bool>, Option<String>, Option<String>) {
+    let Ok(tc) = crate::toolchain::Toolchain::discover() else {
+        return (None, None, None);
+    };
+    let mut cmd = tc.command(&tc.apksigner);
+    let Ok(out) = cmd.args(["verify", "--verbose", "--print-certs"]).arg(apk_path).output() else {
+        return (None, None, None);
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        let msg = stderr.lines().next().or_else(|| stdout.lines().next()).unwrap_or("apksigner verify failed");
+        return (Some(false), Some(msg.trim().to_string()), None);
+    }
+    let mut schemes = Vec::new();
+    for line in stdout.lines() {
+        let t = line.trim();
+        if t.starts_with("Verified using v") {
+            schemes.push(t.to_string());
+        }
+    }
+    let cert_sha = stdout.lines().find_map(|line| {
+        let (_, hex) = line.split_once("certificate SHA-256 digest:")?;
+        let cleaned = hex.trim().to_ascii_lowercase();
+        (cleaned.len() == 64 && cleaned.chars().all(|c| c.is_ascii_hexdigit())).then_some(cleaned)
+    });
+    let summary = if schemes.is_empty() {
+        "apksigner verify passed".to_string()
+    } else {
+        schemes.join("; ")
+    };
+    (Some(true), Some(summary), cert_sha)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -463,6 +598,76 @@ pub mod test_support {
         .concat();
         let content_info = [tlv(0x06, &[0x2a, 0x86]), tlv(0xA0, &tlv(0x30, &signed_data))].concat();
         (tlv(0x30, &content_info), cert)
+    }
+
+    /// Build a binary AXML containing both a string pool, resource map (`0x0180`), and real
+    /// `RES_XML_START_ELEMENT_TYPE` (`0x0102`) chunks for `<uses-permission>` vs decoy elements.
+    pub fn axml_with_elements(real_perms: &[&str], decoy_strings: &[&str]) -> Vec<u8> {
+        let mut strings: Vec<&str> = vec!["name", "manifest", "uses-permission", "meta-data"];
+        let perm_indices: Vec<u32> = real_perms
+            .iter()
+            .map(|p| {
+                let idx = strings.len() as u32;
+                strings.push(p);
+                idx
+            })
+            .collect();
+        let decoy_indices: Vec<u32> = decoy_strings
+            .iter()
+            .map(|d| {
+                let idx = strings.len() as u32;
+                strings.push(d);
+                idx
+            })
+            .collect();
+
+        let mut base = axml(&strings);
+        // Append RES_XML_RESOURCE_MAP_TYPE (0x0180): index 0 ("name") -> 0x01010003
+        let mut res_map = Vec::new();
+        res_map.extend_from_slice(&0x0180u16.to_le_bytes());
+        res_map.extend_from_slice(&8u16.to_le_bytes());
+        res_map.extend_from_slice(&12u32.to_le_bytes());
+        res_map.extend_from_slice(&0x0101_0003u32.to_le_bytes());
+        base.extend_from_slice(&res_map);
+
+        let make_elem = |tag_idx: u32, val_idx: u32| -> Vec<u8> {
+            // 16-byte ResChunk_header + 20-byte ResXMLTree_attrExt + 20-byte ResXMLTree_attribute = 56 bytes
+            let mut c = Vec::with_capacity(56);
+            c.extend_from_slice(&0x0102u16.to_le_bytes());
+            c.extend_from_slice(&16u16.to_le_bytes());
+            c.extend_from_slice(&56u32.to_le_bytes());
+            c.extend_from_slice(&1u32.to_le_bytes()); // lineNumber
+            c.extend_from_slice(&u32::MAX.to_le_bytes()); // comment
+            // attrExt (starts at offset 16):
+            c.extend_from_slice(&u32::MAX.to_le_bytes()); // ns
+            c.extend_from_slice(&tag_idx.to_le_bytes()); // name (pos + 20)
+            c.extend_from_slice(&20u16.to_le_bytes()); // attributeStart (pos + 24)
+            c.extend_from_slice(&20u16.to_le_bytes()); // attributeSize (pos + 26)
+            c.extend_from_slice(&1u16.to_le_bytes()); // attributeCount (pos + 28)
+            c.extend_from_slice(&0u16.to_le_bytes()); // idIndex
+            c.extend_from_slice(&0u16.to_le_bytes()); // classIndex
+            c.extend_from_slice(&0u16.to_le_bytes()); // styleIndex
+            // attribute 0 (starts at pos + 36):
+            c.extend_from_slice(&u32::MAX.to_le_bytes()); // ns
+            c.extend_from_slice(&0u32.to_le_bytes()); // name = index 0 ("name" / 0x01010003)
+            c.extend_from_slice(&val_idx.to_le_bytes()); // rawValue
+            c.extend_from_slice(&8u16.to_le_bytes()); // typedValue.size
+            c.push(0); // res0
+            c.push(0x03); // TYPE_STRING
+            c.extend_from_slice(&val_idx.to_le_bytes()); // data
+            c
+        };
+
+        for idx in perm_indices {
+            base.extend_from_slice(&make_elem(2, idx)); // <uses-permission android:name="..."/>
+        }
+        for idx in decoy_indices {
+            base.extend_from_slice(&make_elem(3, idx)); // <meta-data android:name="..."/> (NOT a permission!)
+        }
+
+        let total = base.len() as u32;
+        base[4..8].copy_from_slice(&total.to_le_bytes());
+        base
     }
 }
 

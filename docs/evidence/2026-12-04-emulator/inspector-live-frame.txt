@@ -1,0 +1,20 @@
+electron2apk IPC inspector
+
+Renderer round-trip     p50 1000 µs   p95 3000 µs
+Main-process handler    p50 303 µs   p95 539 µs
+IPC events per second   36.8
+App PSS                61487 KiB ▂█▁
+Rust allocator heap    2785421 bytes
+Boa JS heap            2776261 bytes (Boa call-scope attribution)
+
+ID                 Channel                  Direction       Operation    Bytes  Renderer µs   Handler µs Result
+76827779-512       system:telemetry         rendererToMain  invoke           2         1400          466 ok
+76827779-511       bench:ipc                rendererToMain  invoke           4          900          291 ok
+76827779-510       bench:ipc                rendererToMain  invoke           4         1100          321 ok
+76827779-509       bench:ipc                rendererToMain  invoke           4         1100          312 ok
+76827779-508       bench:ipc                rendererToMain  invoke           4          800          297 ok
+76827779-507       bench:ipc                rendererToMain  invoke           4         1000          260 ok
+76827779-506       bench:ipc                rendererToMain  invoke           4         1000          309 ok
+76827779-505       bench:ipc                rendererToMain  invoke           4          900          305 ok
+76827779-504       bench:ipc                rendererToMain  invoke           4         1100          319 ok
+76827779-503       bench:ipc                rendererToMain  invoke           4          800          289 ok

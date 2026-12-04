@@ -249,7 +249,11 @@ fn cyclonedx_sbom_lists_dependencies_adapters_and_runtime() {
     assert_eq!(pad["licenses"][0]["license"]["name"], "MIT");
     assert!(comps.iter().any(|c| c["name"] == "desktop-prefs"));
     assert!(comps.iter().any(|c| c["name"] == "libelectron2apk_rt.so"));
-    assert!(bom["metadata"]["properties"].to_string().contains("not enumerated"));
+    assert!(comps.iter().any(|c| c["name"] == "boa_engine"));
+    // Transitive runtime crates are present; android-rt's dev-dependencies are not.
+    assert!(comps.iter().any(|c| c["name"] == "boa_gc"));
+    assert!(!comps.iter().any(|c| c["name"] == "proptest" || c["name"] == "tempfile"));
+    assert!(bom["metadata"]["properties"].to_string().contains("Cargo.lock"));
 }
 
 #[test]
@@ -288,4 +292,60 @@ fn oversized_or_malformed_inputs_are_rejected_without_panics() {
     let bad = fx.tmp.path().join("bad.passport.json");
     fs::write(&bad, "{\"schema\": 1}").unwrap();
     assert!(read_passport(&bad).is_err());
+}
+
+mod proptests {
+    use super::apk::axml_permissions;
+    use super::apk::test_support::axml_with_elements;
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(20))]
+
+        #[test]
+        fn pbt_axml_element_permissions_no_false_positives(
+            perm_suffix in "[A-Z_]{3,16}",
+            decoy_suffix in "[A-Z_]{3,16}",
+        ) {
+            let real_perm = format!("android.permission.{perm_suffix}");
+            let decoy = format!("android.permission.DECOY_{decoy_suffix}");
+            let doc = axml_with_elements(&[&real_perm], &[&decoy]);
+            let (perms, method) = axml_permissions(&doc);
+            prop_assert_eq!(perms, vec![real_perm]);
+            prop_assert!(method.contains("element-level"));
+        }
+
+        #[test]
+        fn pbt_passport_signature_and_attestation_tamper(
+            tool_ver in "0\\.[4-9]\\.[0-9]",
+            tamper_byte in 1u8..=255,
+        ) {
+            let mut fx = Fixture::new();
+            let apk = fx.apk("pbt.apk", ADAPTER_SRC, None);
+            let mut p = build_passport(&fx.opts(&apk)).unwrap();
+            p.tool_version = tool_ver;
+            let sk = load_signing_key(&fx.key_path).unwrap();
+            p.sign(&sk).unwrap();
+            prop_assert!(p.verify_signature().is_ok());
+
+            let att_str = render::attestation(&p).unwrap();
+            let att: serde_json::Value = serde_json::from_str(&att_str).unwrap();
+            prop_assert_eq!(&att["schema"], &serde_json::json!("e2a.attestation/v1"));
+            use base64::Engine as _;
+            let payload = base64::engine::general_purpose::STANDARD.decode(att["payload"].as_str().unwrap()).unwrap();
+            prop_assert_eq!(payload.clone(), p.signing_bytes().unwrap());
+            prop_assert_eq!(att["statement"]["predicate"]["payloadSha256"].as_str().unwrap(), crate::repair::registry::model::sha256_hex(&payload));
+            prop_assert_eq!(att["statement"]["subject"][0]["digest"]["sha256"].as_str().unwrap(), p.apk.sha256.as_str());
+            let qr = render::qr_lookup_uri(&p).unwrap();
+            prop_assert!(qr.starts_with("e2a://passport/v1?apk="));
+
+            let mut tampered = p.clone();
+            let mut bytes = tampered.apk.sha256.into_bytes();
+            bytes[0] = if bytes[0] == b'a' { b'b' } else { b'a' };
+            let _ = tamper_byte;
+            tampered.apk.sha256 = String::from_utf8(bytes).unwrap();
+            prop_assert!(tampered.verify_signature().is_err());
+        }
+    }
 }

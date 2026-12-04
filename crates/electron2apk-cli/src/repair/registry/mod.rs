@@ -295,10 +295,89 @@ impl Registry {
     }
 
     fn signing_key(&self) -> Result<SigningKey, String> {
-        let text = fs::read_to_string(self.key_path()).map_err(|e| format!("Failed reading signing key: {e}"))?;
-        let raw = hex_decode(&text).ok_or("signing key is not valid hex")?;
-        let seed: [u8; 32] = raw.try_into().map_err(|_| "signing key must be 32 bytes")?;
-        Ok(SigningKey::from_bytes(&seed))
+        load_key_file(&self.key_path())
+    }
+
+    pub fn protect_key(&self, passphrase: &str) -> Result<String, String> {
+        let key = self.signing_key()?;
+        let env = encrypt_signing_key(&key, passphrase)?;
+        let body = serde_json::to_string_pretty(&env).map_err(|e| e.to_string())?;
+        write_atomic(&self.key_path(), body.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(self.key_path(), fs::Permissions::from_mode(0o600));
+        }
+        let kid = key_id(&key.verifying_key());
+        self.log("protect-key", "-", json!({ "keyId": kid, "schema": ENCRYPTED_KEY_SCHEMA }))?;
+        Ok(kid)
+    }
+
+    pub fn delegate_key(&self, delegate_pub_hex: &str, scope: &str, valid_days: u64) -> Result<DelegationCert, String> {
+        let delegator = self.signing_key()?;
+        let delegate_vk = parse_verifying_key(delegate_pub_hex.trim())?;
+        let now = now_secs();
+        let mut cert = DelegationCert {
+            schema: DELEGATION_SCHEMA.into(),
+            delegator_key_id: key_id(&delegator.verifying_key()),
+            delegator_public_key: hex_encode(delegator.verifying_key().as_bytes()),
+            delegate_key_id: key_id(&delegate_vk),
+            delegate_public_key: hex_encode(delegate_vk.as_bytes()),
+            scope: scope.to_string(),
+            created_at: now,
+            expires_at: now.saturating_add(valid_days.max(1) * 86_400),
+            signature: None,
+        };
+        cert.sign(&delegator)?;
+        let path = self.root.join("trust").join(format!("{}.delegation.json", cert.delegate_key_id));
+        write_atomic(&path, serde_json::to_string_pretty(&cert).map_err(|e| e.to_string())?.as_bytes())?;
+        self.log("delegate", "-", json!({ "delegator": cert.delegator_key_id, "delegate": cert.delegate_key_id, "scope": scope }))?;
+        Ok(cert)
+    }
+
+    pub fn rotate_key(&self, valid_days: u64) -> Result<(String, String), String> {
+        let old_key = self.signing_key()?;
+        let old_id = key_id(&old_key.verifying_key());
+        let new_key = generate_key()?;
+        let new_pub = hex_encode(new_key.verifying_key().as_bytes());
+        let cert = self.delegate_key(&new_pub, "*", valid_days)?;
+        let new_id = cert.delegate_key_id.clone();
+        if let Ok(pass) = std::env::var("E2A_KEY_PASSPHRASE") {
+            if !pass.is_empty() {
+                let env = encrypt_signing_key(&new_key, &pass)?;
+                write_atomic(&self.key_path(), serde_json::to_string_pretty(&env).map_err(|e| e.to_string())?.as_bytes())?;
+            } else {
+                write_atomic(&self.key_path(), hex_encode(&new_key.to_bytes()).as_bytes())?;
+            }
+        } else {
+            write_atomic(&self.key_path(), hex_encode(&new_key.to_bytes()).as_bytes())?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(self.key_path(), fs::Permissions::from_mode(0o600));
+        }
+        self.trust_key(&new_pub)?;
+        self.log("rotate-key", "-", json!({ "oldKeyId": old_id, "newKeyId": new_id }))?;
+        Ok((old_id, new_id))
+    }
+
+    pub fn resolve_trusted_signer(&self, signer_id: &str, module_id: &str) -> Option<(VerifyingKey, String)> {
+        let direct = self.trusted_keys();
+        if let Some(vk) = direct.get(signer_id) {
+            return Some((*vk, format!("trusted key {signer_id}")));
+        }
+        let cert_path = self.root.join("trust").join(format!("{signer_id}.delegation.json"));
+        if let Ok(text) = fs::read_to_string(cert_path) {
+            if let Ok(cert) = serde_json::from_str::<DelegationCert>(&text) {
+                if let Some(root_vk) = direct.get(&cert.delegator_key_id) {
+                    if let Ok(del_vk) = cert.verify(root_vk, now_secs(), module_id) {
+                        return Some((del_vk, format!("delegated key {signer_id} via {}", cert.delegator_key_id)));
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub fn local_key_id(&self) -> Result<String, String> {
@@ -623,13 +702,12 @@ impl Registry {
         let ids_ok = is_safe_component(&entry.id) && is_safe_component(&entry.version) && Version::parse(&entry.version).is_ok();
         add("identifiers", ids_ok, if ids_ok { "ok".into() } else { "id or version is not a safe semver identifier".into() });
 
-        let trusted = self.trusted_keys();
         let (sig_ok, sig_detail) = match &entry.signature {
             None => (false, "manifest is unsigned".to_string()),
-            Some(sig) => match trusted.get(&sig.key_id) {
+            Some(sig) => match self.resolve_trusted_signer(&sig.key_id, &entry.id) {
                 None => (false, format!("signer key {} is not in the trust store", sig.key_id)),
-                Some(k) => match entry.verify_signature(k) {
-                    Ok(()) => (true, format!("valid ed25519 signature by trusted key {}", sig.key_id)),
+                Some((k, label)) => match entry.verify_signature(&k) {
+                    Ok(()) => (true, format!("valid ed25519 signature by {label}")),
                     Err(e) => (false, e),
                 },
             },
@@ -924,6 +1002,97 @@ impl Registry {
         Ok(report)
     }
 
+    pub fn export_bundle(&self) -> Result<Value, String> {
+        use base64::Engine as _;
+        let entries = self.all_entries();
+        let mut objects = BTreeMap::new();
+        for e in &entries {
+            if let Ok(p) = self.object_path(&e.source_sha256) {
+                if let Ok(bytes) = read_bounded(&p, MAX_OBJECT_BYTES) {
+                    objects.insert(
+                        e.source_sha256.clone(),
+                        base64::engine::general_purpose::STANDARD.encode(bytes),
+                    );
+                }
+            }
+        }
+        Ok(json!({
+            "schema": "e2a.registry.bundle/v1",
+            "entries": entries,
+            "objects": objects,
+            "state": self.state(),
+        }))
+    }
+
+    pub fn sync_http(&self, url: &str, token: Option<&str>, apply_revocations: bool) -> Result<SyncReport, String> {
+        use base64::Engine as _;
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::time::Duration;
+
+        let rest = url.strip_prefix("http://").ok_or("HTTP sync URL must start with http://")?;
+        let (host_port, path) = match rest.split_once('/') {
+            Some((hp, p)) => (hp, format!("/{p}")),
+            None => (rest, "/v1/bundle.json".to_string()),
+        };
+        let path = if path == "/" { "/v1/bundle.json".to_string() } else { path };
+        let mut stream = TcpStream::connect(host_port).map_err(|e| format!("Failed connecting to {host_port}: {e}"))?;
+        stream.set_read_timeout(Some(Duration::from_secs(15))).ok();
+        stream.set_write_timeout(Some(Duration::from_secs(15))).ok();
+        let auth_hdr = match token {
+            Some(t) if !t.is_empty() => format!("Authorization: Bearer {t}\r\n"),
+            _ => String::new(),
+        };
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {host_port}\r\n{auth_hdr}Connection: close\r\n\r\n"
+        )
+        .map_err(|e| e.to_string())?;
+        stream.flush().map_err(|e| e.to_string())?;
+        let mut resp = Vec::new();
+        stream.take(16 * 1024 * 1024).read_to_end(&mut resp).map_err(|e| e.to_string())?;
+        let sep = resp.windows(4).position(|w| w == b"\r\n\r\n").ok_or("Malformed HTTP response")?;
+        let head = String::from_utf8_lossy(&resp[..sep]);
+        if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+            let status = head.lines().next().unwrap_or("HTTP error");
+            return Err(format!("Remote registry rejected sync: {status}"));
+        }
+        let bundle: Value = serde_json::from_slice(&resp[sep + 4..]).map_err(|e| format!("Invalid bundle JSON: {e}"))?;
+        if bundle["schema"] != "e2a.registry.bundle/v1" {
+            return Err("Unsupported remote registry bundle schema".into());
+        }
+        let stage = tempfile::tempdir().map_err(|e| e.to_string())?;
+        fs::create_dir_all(stage.path().join("entries")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(stage.path().join("objects")).map_err(|e| e.to_string())?;
+        fs::write(stage.path().join("registry.json"), br#"{"schema":"e2a.registry/v1"}"#).map_err(|e| e.to_string())?;
+        if let Some(objs) = bundle["objects"].as_object() {
+            for (sha, b64) in objs {
+                if sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit()) {
+                    if let Some(s) = b64.as_str() {
+                        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(s) {
+                            let _ = fs::write(stage.path().join("objects").join(format!("{sha}.js")), raw);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(entries) = bundle["entries"].as_array() {
+            for item in entries {
+                if let (Some(id), Some(ver)) = (item["id"].as_str(), item["version"].as_str()) {
+                    if is_safe_component(id) && is_safe_component(ver) {
+                        let d = stage.path().join("entries").join(id);
+                        let _ = fs::create_dir_all(&d);
+                        let _ = fs::write(d.join(format!("{ver}.json")), serde_json::to_vec_pretty(item).unwrap_or_default());
+                    }
+                }
+            }
+        }
+        if bundle.get("state").is_some() {
+            let _ = fs::write(stage.path().join("state.json"), serde_json::to_vec_pretty(&bundle["state"]).unwrap_or_default());
+        }
+        self.sync_from(stage.path(), apply_revocations)
+    }
+
     fn quarantine_incoming(&self, entry: &Entry, reason: &str, report: &mut SyncReport) -> Result<(), String> {
         let tag = &sha256_hex(entry.source_sha256.as_bytes())[..8];
         let dir = self.root.join("quarantine").join(&entry.id);
@@ -1166,6 +1335,92 @@ pub fn cmd_resolve(reg: &Registry, input: &Path, android_api: u32, allow_unknown
     }
     let _ = fs::remove_dir_all(&stage);
     Ok(())
+}
+
+pub fn load_key_file(path: &Path) -> Result<SigningKey, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("Failed reading signing key {}: {e}", path.display()))?;
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') {
+        let env: EncryptedKeyEnvelope = serde_json::from_str(trimmed)
+            .map_err(|e| format!("Invalid encrypted key {}: {e}", path.display()))?;
+        let pass = std::env::var("E2A_KEY_PASSPHRASE")
+            .map_err(|_| "Signing key is encrypted; set E2A_KEY_PASSPHRASE to unlock it".to_string())?;
+        return decrypt_signing_key(&env, &pass);
+    }
+    let raw = hex_decode(trimmed).ok_or("signing key is not valid hex")?;
+    let seed: [u8; 32] = raw.try_into().map_err(|_| "signing key must be 32 bytes of hex")?;
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn serve_http_once_or_until(
+    listener: std::net::TcpListener,
+    reg: &Registry,
+    expected_token: &str,
+    max_requests: usize,
+    timeout: std::time::Duration,
+) -> Result<usize, String> {
+    use std::io::{Read, Write};
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + timeout;
+    let mut served = 0usize;
+    let expected_header = format!("Bearer {expected_token}");
+    while std::time::Instant::now() < deadline && served < max_requests {
+        let mut stream = match listener.accept() {
+            Ok((s, _)) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+        let mut req = [0u8; 4096];
+        let Ok(n) = stream.read(&mut req) else { continue; };
+        if n == 0 {
+            continue;
+        }
+        served += 1;
+        let text = String::from_utf8_lossy(&req[..n]);
+        let mut authed = false;
+        for line in text.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("authorization") {
+                    authed = ct_eq(v.trim().as_bytes(), expected_header.as_bytes());
+                }
+            }
+        }
+        if !authed {
+            let body = b"{\"error\":\"unauthorized\"}";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(body);
+            continue;
+        }
+        let payload = serde_json::to_vec(&reg.export_bundle()?).map_err(|e| e.to_string())?;
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        let _ = stream.write_all(&payload);
+        let _ = stream.flush();
+    }
+    Ok(served)
 }
 
 #[cfg(test)]

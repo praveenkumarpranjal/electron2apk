@@ -168,10 +168,7 @@ fn now_secs() -> u64 {
 }
 
 pub fn load_signing_key(path: &Path) -> Result<SigningKey, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("Failed reading signing key {}: {e}", path.display()))?;
-    let raw = hex_decode(&text).ok_or("signing key is not valid hex")?;
-    let seed: [u8; 32] = raw.try_into().map_err(|_| "signing key must be 32 bytes of hex")?;
-    Ok(SigningKey::from_bytes(&seed))
+    crate::repair::registry::load_key_file(path)
 }
 
 fn hash_tree(dir: &Path) -> Result<String, String> {
@@ -254,9 +251,13 @@ pub fn build_passport(opts: &GenerateOptions) -> Result<Passport, String> {
         "Compatibility is not summarized as a score. Read each evidence category separately.".to_string(),
     ];
     let mut not_assessed = vec![
-        "Reproducible build: the build was not repeated or compared.".to_string(),
-        "APK signature validity: the signing certificate was read from the v1 signature block, but the signature itself was not validated (apksigner is not run by this command).".to_string(),
+        "Reproducible build: run `electron2apk passport reproduce <input>` to repeat and compare two independent builds.".to_string(),
     ];
+    if facts.apksigner_verified != Some(true) {
+        not_assessed.push(
+            "APK signature validity: apksigner was not run or did not validate this archive.".to_string(),
+        );
+    }
 
     let input = match &opts.input {
         Some(p) => {
@@ -308,6 +309,19 @@ pub fn build_passport(opts: &GenerateOptions) -> Result<Passport, String> {
         sha256: None,
         bytes: None,
     });
+    if let Some(ok) = facts.apksigner_verified {
+        evidence.get_mut("security-policy").unwrap().push(EvidenceItem {
+            kind: "fact".into(),
+            name: "apksigner cryptographic check".into(),
+            summary: format!(
+                "{}: {}",
+                if ok { "PASS" } else { "FAIL" },
+                facts.apksigner_detail.as_deref().unwrap_or("checked")
+            ),
+            sha256: facts.signing_certificate.as_ref().map(|c| c.sha256.clone()),
+            bytes: None,
+        });
+    }
     evidence.get_mut("security-policy").unwrap().push(EvidenceItem {
         kind: "fact".into(),
         name: "packaged IPC policy".into(),
@@ -387,9 +401,10 @@ pub fn build_passport(opts: &GenerateOptions) -> Result<Passport, String> {
     if facts.signing_certificate.is_none() {
         limitations.push("No signing certificate could be read from the APK.".into());
     }
-    limitations.push("Permission list comes from a string-pool scan of the binary manifest. It may over- or under-report.".into());
+    if facts.permissions_method.contains("string-pool") {
+        limitations.push("Permission list comes from a string-pool scan of the binary manifest. It may over- or under-report.".into());
+    }
     not_assessed.push("Performance: no measured device performance is attached unless listed under device-performance.".into());
-    not_assessed.push("SBOM scope: Rust crate dependencies of the native runtime are not enumerated.".into());
 
     Ok(Passport {
         schema: SCHEMA.into(),
@@ -439,6 +454,7 @@ pub fn cmd_generate(opts: &GenerateOptions) -> Result<(), String> {
     let html = write(format!("{stem}.passport.html"), render::html(&p))?;
     let cdx = write(format!("{stem}.cdx.json"), render::cyclonedx(&p)?)?;
     let manifest = write(format!("{stem}.manifest.json"), render::manifest(&p)?)?;
+    let attestation = write(format!("{stem}.attestation.json"), render::attestation(&p)?)?;
     println!("Passport for {}", p.apk.file_name);
     println!("  apk sha256   : {}", p.apk.sha256);
     println!("  signer       : {}", p.signer.as_ref().map(|s| s.key_id.as_str()).unwrap_or("-"));
@@ -446,6 +462,7 @@ pub fn cmd_generate(opts: &GenerateOptions) -> Result<(), String> {
     println!("  report       : {}  {}", md.display(), html.display());
     println!("  sbom         : {}", cdx.display());
     println!("  manifest     : {}", manifest.display());
+    println!("  attestation  : {}", attestation.display());
     let provided = |c: &str| p.evidence[c].iter().filter(|e| e.kind != "fact").count();
     println!("  evidence (separate categories; items beyond static facts):");
     for c in CATEGORIES {
@@ -533,6 +550,13 @@ pub fn verify(apk_path: &Path, passport: &Passport, trusted: &[VerifyingKey]) ->
             }
             let bad: Vec<&str> = actual.adapters.iter().filter(|x| !x.hash_verified).map(|x| x.specifier.as_str()).collect();
             add("adapter-integrity", bad.is_empty(), if bad.is_empty() { "every packaged adapter matches its manifest hash".into() } else { format!("mismatch: {}", bad.join(", ")) });
+            if let Some(sig_ok) = actual.apksigner_verified {
+                add(
+                    "apksigner",
+                    sig_ok,
+                    actual.apksigner_detail.unwrap_or_else(|| if sig_ok { "apksigner verify passed".into() } else { "apksigner verify failed".into() }),
+                );
+            }
         }
         Err(e) => add("apk-readable", false, e),
     }
@@ -583,7 +607,13 @@ pub fn cmd_export(passport_path: &Path, format: &str, output: Option<&Path>) -> 
         "html" => render::html(&p),
         "cyclonedx" | "sbom" => render::cyclonedx(&p)?,
         "manifest" => render::manifest(&p)?,
-        other => return Err(format!("unknown format '{other}'. Use md, html, cyclonedx, or manifest.")),
+        "attestation" => render::attestation(&p)?,
+        "qr" => {
+            let uri = render::qr_lookup_uri(&p)?;
+            let code = qrcode::QrCode::new(uri.as_bytes()).map_err(|e| e.to_string())?;
+            format!("{}\n{uri}\n", code.render::<qrcode::render::unicode::Dense1x2>().build())
+        }
+        other => return Err(format!("unknown format '{other}'. Use md, html, cyclonedx, manifest, attestation, or qr.")),
     };
     match output {
         Some(path) => {
@@ -593,6 +623,54 @@ pub fn cmd_export(passport_path: &Path, format: &str, output: Option<&Path>) -> 
         None => print!("{body}"),
     }
     Ok(())
+}
+
+pub fn cmd_qr(passport_path: &Path) -> Result<(), String> {
+    cmd_export(passport_path, "qr", None)
+}
+
+pub fn cmd_reproduce(input: &Path) -> Result<(), String> {
+    let tc = crate::toolchain::Toolchain::discover()?;
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let apk_a = tmp.path().join("repro-a.apk");
+    let apk_b = tmp.path().join("repro-b.apk");
+    let make_opts = |out: PathBuf| crate::apk_builder::BuildOptions {
+        input: input.to_path_buf(),
+        output: out,
+        package_id: Some("dev.electron2apk.repro".into()),
+        app_name: Some("ReproCheck".into()),
+        runtime_so: None,
+        mobile_adapt: true,
+        specialize: false,
+        install: false,
+        run: false,
+        device: None,
+        adapters: None,
+        ipc_allow: None,
+        touch: crate::touch::Features::default(),
+        telemetry: false,
+        signing_keystore: None,
+        parity_report: None,
+    };
+    crate::apk_builder::build_apk(&tc, &make_opts(apk_a.clone()))?;
+    crate::apk_builder::build_apk(&tc, &make_opts(apk_b.clone()))?;
+    let fa = apk::inspect(&apk_a)?;
+    let fb = apk::inspect(&apk_b)?;
+    let rt_match = fa.runtime.as_ref().map(|r| &r.sha256) == fb.runtime.as_ref().map(|r| &r.sha256);
+    let ipc_match = fa.ipc_policy == fb.ipc_policy;
+    let perm_match = fa.permissions == fb.permissions;
+    let entries_match = fa.entry_count == fb.entry_count;
+    println!("passport reproduce {}", input.display());
+    println!("  [{}] entry-count     {} vs {}", if entries_match { "PASS" } else { "DIFF" }, fa.entry_count, fb.entry_count);
+    println!("  [{}] runtime-sha256  {}", if rt_match { "PASS" } else { "DIFF" }, fa.runtime.as_ref().map(|r| r.sha256.as_str()).unwrap_or("none"));
+    println!("  [{}] ipc-policy      {}", if ipc_match { "PASS" } else { "DIFF" }, fa.ipc_policy.as_ref().map(|i| i.sha256.as_str()).unwrap_or("none"));
+    println!("  [{}] permissions     [{}]", if perm_match { "PASS" } else { "DIFF" }, fa.permissions.join(", "));
+    println!("  [INFO] whole-apk-sha  {} vs {} (APK zip/signature timestamps may differ across runs)", &fa.sha256[..16], &fb.sha256[..16]);
+    if entries_match && rt_match && ipc_match && perm_match {
+        Ok(())
+    } else {
+        Err("reproducibility check detected payload drift between consecutive builds".into())
+    }
 }
 
 #[cfg(test)]

@@ -66,3 +66,15 @@ See "Security notes" in [LAZARUS_REGISTRY.md](LAZARUS_REGISTRY.md) and [FEATURE_
 ## Next action
 
 Ghost Mirror, which needs an Android device and `adb`. Without a device, a narrower desktop-only slice (workflow format, replay of the host Boa session, IPC trace comparison against Node) can proceed.
+
+## 2026-12-04 continuation (macOS)
+
+Status of each Lazarus feature as of this session, by evidence on this host:
+
+| Feature | State |
+| --- | --- |
+| Ghost Mirror | MVP: `mirror compare` / `mirror check`, workflow format `e2a.mirror.workflow/v1`, desktop target (Node.js + `electron` stub) and runtime target (host build of the APK runtime), step and `userData` state comparison with volatile-key redaction and path scrubbing, golden regression files, and a `__e2a_compat_gaps.json` handoff for `repair run --gaps`. Missing: Android-device target, renderer/WebView recording. |
+| TrustDNA | Added in the inherited diff and checked against real APKs here: apksigner verification, element-level `<uses-permission>` parsing, transitive runtime crates in the SBOM, `build --passport`, terminal QR, `passport reproduce`, and an attestation. The attestation is an in-toto Statement plus the passport Ed25519 signature. It is not DSSE, and the code says so. The QR encodes an offline `e2a://` identifier; no lookup service exists. |
+| Lazarus Registry | The inherited diff added HTTP sync with a Bearer token, key encryption at rest (now Argon2id + ChaCha20-Poly1305 instead of a hand-written iterated SHA-256), rotation, and scoped delegation certificates. HTTP sync is plaintext: the token can be observed on the network. Entry integrity still comes from Ed25519 signatures. |
+| Convert | Resumable pipeline: analyze → repair (stops at the approval gate) → build → passport → mirror → report. |
+| Morph UI, Quantum Handoff, FrankenBridge, Adaptive Runtime profiles/PGO, Lazarus Studio dashboard | Not started. |

@@ -126,37 +126,12 @@ pub const JS_BOOTSTRAP: &str = r#"
   };
 
   // Real Uint8Array-backed Buffer implementation
-  const B64_ALPHA = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   function bytesToBase64(bytes) {
-    let out = '';
-    for (let i = 0; i < bytes.length; i += 3) {
-      const b0 = bytes[i];
-      const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
-      const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
-      const trip = (b0 << 16) | (b1 << 8) | b2;
-      out += B64_ALPHA[(trip >> 18) & 63];
-      out += B64_ALPHA[(trip >> 12) & 63];
-      out += i + 1 < bytes.length ? B64_ALPHA[(trip >> 6) & 63] : '=';
-      out += i + 2 < bytes.length ? B64_ALPHA[trip & 63] : '=';
-    }
-    return out;
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    return __e2a.bytesToB64(u8);
   }
   function base64ToBytes(str) {
-    const clean = String(str).replace(/[^A-Za-z0-9+/=]/g, '');
-    const out = [];
-    for (let i = 0; i < clean.length; i += 4) {
-      const c0 = B64_ALPHA.indexOf(clean[i]);
-      const c1 = B64_ALPHA.indexOf(clean[i + 1]);
-      const ch2 = clean[i + 2];
-      const ch3 = clean[i + 3];
-      const c2 = (!ch2 || ch2 === '=') ? -1 : B64_ALPHA.indexOf(ch2);
-      const c3 = (!ch3 || ch3 === '=') ? -1 : B64_ALPHA.indexOf(ch3);
-      if (c0 < 0 || c1 < 0) break;
-      out.push((c0 << 2) | (c1 >> 4));
-      if (c2 >= 0) out.push(((c1 & 15) << 4) | (c2 >> 2));
-      if (c3 >= 0) out.push(((c2 & 3) << 6) | c3);
-    }
-    return new Uint8Array(out);
+    return __e2a.b64ToBytes(String(str ?? ''));
   }
   function utf8Encode(str) {
     const out = [];
@@ -200,17 +175,24 @@ pub const JS_BOOTSTRAP: &str = r#"
 
   class E2ABuffer extends Uint8Array {
     static from(val, enc = 'utf8') {
-      if (val instanceof Uint8Array) return new E2ABuffer(val);
+      if (val instanceof Uint8Array) {
+        const copy = new E2ABuffer(val.byteLength);
+        copy.set(val);
+        return copy;
+      }
       if (Array.isArray(val)) return new E2ABuffer(val);
-      if (val instanceof ArrayBuffer) return new E2ABuffer(new Uint8Array(val));
+      if (val instanceof ArrayBuffer) return new E2ABuffer(val.slice(0));
       const s = String(val ?? '');
       const e = String(enc || 'utf8').toLowerCase();
       if (e === 'hex') {
-        const arr = new Uint8Array(Math.floor(s.length / 2));
+        const arr = new E2ABuffer(Math.floor(s.length / 2));
         for (let i = 0; i < arr.length; i++) arr[i] = parseInt(s.slice(i * 2, i * 2 + 2), 16) || 0;
-        return new E2ABuffer(arr);
+        return arr;
       }
-      if (e === 'base64') return new E2ABuffer(base64ToBytes(s));
+      if (e === 'base64') {
+        const u8 = base64ToBytes(s);
+        return new E2ABuffer(u8.buffer, u8.byteOffset, u8.byteLength);
+      }
       return new E2ABuffer(utf8Encode(s));
     }
     static alloc(n, fill = 0) {
@@ -368,24 +350,30 @@ pub const JS_BOOTSTRAP: &str = r#"
     };
   }
 
-  function encodeForWrite(data, enc) {
+  function writeTarget(filePath, data, opt) {
+    const enc = typeof opt === 'string' ? opt : (opt && opt.encoding ? String(opt.encoding).toLowerCase() : null);
     if (data instanceof Uint8Array) {
-      return { isB64: true, payload: bytesToBase64(data) };
+      __e2a.writeFileBytes(String(filePath), data);
+      return;
     }
-    const e = enc ? String(enc).toLowerCase() : 'utf8';
-    if (e === 'base64') {
-      return { isB64: true, payload: bytesToBase64(base64ToBytes(String(data ?? ''))) };
+    if (enc === 'base64') {
+      __e2a.writeFileBytes(String(filePath), base64ToBytes(String(data ?? '')));
+      return;
     }
-    if (e === 'hex') {
-      return { isB64: true, payload: bytesToBase64(E2ABuffer.from(String(data ?? ''), 'hex')) };
+    if (enc === 'hex') {
+      __e2a.writeFileBytes(String(filePath), E2ABuffer.from(String(data ?? ''), 'hex'));
+      return;
     }
-    return { isB64: false, payload: String(data ?? '') };
+    __e2a.writeFile(String(filePath), String(data ?? ''));
   }
 
   function decodeAfterRead(p, opt) {
-    const enc = typeof opt === 'string' ? opt : (opt && opt.encoding ? String(opt.encoding) : null);
-    const b64 = __e2a.readFileB64(String(p));
-    const buf = E2ABuffer.from(b64, 'base64');
+    const enc = typeof opt === 'string' ? opt : (opt && opt.encoding ? String(opt.encoding).toLowerCase() : null);
+    if (enc === 'utf8' || enc === 'utf-8') {
+      return __e2a.readFile(String(p));
+    }
+    const u8 = __e2a.readFileBytes(String(p));
+    const buf = new E2ABuffer(u8.buffer, u8.byteOffset, u8.byteLength);
     if (!enc) return buf;
     return buf.toString(enc);
   }
@@ -403,10 +391,7 @@ pub const JS_BOOTSTRAP: &str = r#"
     }
     async writeFile(data, opt) {
       try {
-        const enc = typeof opt === 'string' ? opt : (opt && opt.encoding ? opt.encoding : undefined);
-        const w = encodeForWrite(data, enc);
-        if (w.isB64) __e2a.writeFileB64(this._path, w.payload);
-        else __e2a.writeFile(this._path, w.payload);
+        writeTarget(this._path, data, opt);
       } catch (e) { throw wrapHostError(e); }
     }
     async sync() {}
@@ -432,10 +417,7 @@ pub const JS_BOOTSTRAP: &str = r#"
         if (pOrHandle && typeof pOrHandle === 'object' && pOrHandle._path) {
           return await pOrHandle.writeFile(data, opt);
         }
-        const enc = typeof opt === 'string' ? opt : (opt && opt.encoding ? opt.encoding : undefined);
-        const w = encodeForWrite(data, enc);
-        if (w.isB64) __e2a.writeFileB64(String(pOrHandle), w.payload);
-        else __e2a.writeFile(String(pOrHandle), w.payload);
+        writeTarget(String(pOrHandle), data, opt);
       } catch (e) { throw wrapHostError(e); }
     },
     appendFile: async (p, data) => {
@@ -509,10 +491,7 @@ pub const JS_BOOTSTRAP: &str = r#"
     },
     writeFileSync: (p, data, opt) => {
       try {
-        const enc = typeof opt === 'string' ? opt : (opt && opt.encoding ? opt.encoding : undefined);
-        const w = encodeForWrite(data, enc);
-        if (w.isB64) __e2a.writeFileB64(String(p), w.payload);
-        else __e2a.writeFile(String(p), w.payload);
+        writeTarget(String(p), data, opt);
       } catch (e) { throw wrapHostError(e); }
     },
     appendFileSync: (p, data) => {
@@ -591,11 +570,11 @@ pub const JS_BOOTSTRAP: &str = r#"
       const chunks = [];
       return {
         update(chunk, encoding) {
-          chunks.push(E2ABuffer.from(chunk instanceof Uint8Array ? chunk : String(chunk), encoding));
+          chunks.push(chunk instanceof Uint8Array ? chunk : E2ABuffer.from(String(chunk), encoding));
           return this;
         },
         digest(_enc) {
-          return __e2a.sha256Bytes(bytesToBase64(E2ABuffer.concat(chunks)));
+          return __e2a.sha256Typed(chunks.length === 1 ? chunks[0] : E2ABuffer.concat(chunks));
         },
       };
     },
@@ -1126,8 +1105,31 @@ pub const JS_BOOTSTRAP: &str = r#"
     ClipboardItem: function (d) { return d; },
     shell: {
       openExternal: async (u) => {
-        __e2a.pushRendererEvent('__e2a:openExternal', JSON.stringify([String(u)]));
+        const raw = String(u ?? '').trim();
+        const schemeMatch = raw.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
+        if (!schemeMatch) {
+          throw wrapHostError('EINVAL: Invalid external URL');
+        }
+        const scheme = schemeMatch[1].toLowerCase() + ':';
+        if (scheme !== 'https:' && scheme !== 'http:' && scheme !== 'mailto:') {
+          throw wrapHostError('EACCES: Blocked unsafe external URI scheme ' + scheme);
+        }
+        if (scheme === 'https:' || scheme === 'http:') {
+          const authorityMatch = raw.match(/^https?:\/\/([^/?#\s]+)(?:[/?#]|$)/i);
+          if (!authorityMatch) {
+            throw wrapHostError('EINVAL: Invalid HTTP/HTTPS authority');
+          }
+          const authority = authorityMatch[1];
+          const host = authority.replace(/:\d+$/, '').toLowerCase();
+          if (!host || authority.includes('@') || host === 'appassets.electron2apk.local') {
+            throw wrapHostError('EACCES: Blocked unsafe external host');
+          }
+        } else if (!/^mailto:[^\s/?#@]+@[^\s/?#@]+/i.test(raw)) {
+          throw wrapHostError('EINVAL: Invalid mailto address');
+        }
+        __e2a.pushRendererEvent('__e2a:openExternal', JSON.stringify([raw]));
       },
+      openPath: async () => 'ENOSYS: shell.openPath is unsupported in Android sandbox',
       showItemInFolder: () => {},
     },
     dialog: {
@@ -1463,17 +1465,36 @@ pub const JS_BOOTSTRAP: &str = r#"
         ? pathMod.resolve(baseDir || osInfo.appDir, key)
         : pathMod.join(osInfo.appDir, 'node_modules', key);
 
+      // Node resolution order: exact file, extensions, package.json "main", index files.
+      // Directories are never loaded as files (that surfaced as EISDIR instead of a missing module).
+      const isFileAt = (c) => {
+        try {
+          const s = JSON.parse(__e2a.stat(c));
+          return !!(s.isFile || s.isSymbolicLink);
+        } catch (_) {
+          return false;
+        }
+      };
       const candidates = [
         resolved,
         resolved + '.js',
         resolved + '.mjs',
         resolved + '.cjs',
         resolved + '.json',
-        pathMod.join(resolved, 'index.js'),
       ];
+      const pkgJson = pathMod.join(resolved, 'package.json');
+      if (isFileAt(pkgJson)) {
+        let main = null;
+        try { main = JSON.parse(__e2a.readFile(pkgJson)).main; } catch (_) { main = null; }
+        if (typeof main === 'string' && main.trim()) {
+          const m = pathMod.join(resolved, main);
+          candidates.push(m, m + '.js', m + '.json', pathMod.join(m, 'index.js'));
+        }
+      }
+      candidates.push(pathMod.join(resolved, 'index.js'), pathMod.join(resolved, 'index.json'));
 
       for (const c of candidates) {
-        if (__e2a.exists(c)) {
+        if (isFileAt(c)) {
           return globalThis.__e2aLoadCjsFile(c);
         }
       }

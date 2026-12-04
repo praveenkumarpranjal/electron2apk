@@ -2,13 +2,65 @@
 
 > **Desktop apps. Mobile devices. No desktop runtime.**
 
-**`electron2apk`** (`v0.4.0`) is a Rust-powered Electron compatibility runtime and zero-Gradle Android APK compiler that runs compatible desktop Electron applications (`.asar`, macOS `.dmg`, `.zip`, `.app`, or unpacked directories) on `arm64-v8a` Android devices without bundling Node.js, Chromium, or `proot`/VMs.
+## For judges
+
+**`electron2apk`** (`v0.5.0`) converts desktop Electron applications into signed, 16 KiB-aligned Android `arm64-v8a` APKs without bundling Node.js (~80 MB) or Chromium (~180 MB). It is a **Frankenstein** entry because it stitches together five distinct technologies into one offline-capable mobile runtime: **Electron/Node.js APIs**, a **Rust** host/runtime (`android-rt`), the **Boa** ES2023 JavaScript engine, the **Android System WebView** over an origin-restricted `WebMessageChannel` bridge, and a **Model Context Protocol (MCP)** server (`electron2apk-mcp`).
+
+### Try it in 5 minutes
+
+- **Option A — Install the prebuilt VoltPad APK (`v0.5.0`) on an Android 15 `arm64-v8a` device or emulator:**
+  1. Download `voltpad.apk` (or `voltpad-touch.apk` for the opt-in touch overlay) from the [v0.5.0 release](https://github.com/praveenkumarpranjal/electron2apk/releases/tag/v0.5.0).
+  2. Install and launch via `adb`:
+     ```bash
+     adb install -r voltpad.apk
+     adb shell am start -W -n dev.kirowin.voltpad/dev.electron2apk.runtime.MainActivity
+     ```
+     For `voltpad-touch.apk`, use package `dev.kirowin.voltpad.touch`:
+     ```bash
+     adb install -r voltpad-touch.apk
+     adb shell am start -W -n dev.kirowin.voltpad.touch/dev.electron2apk.runtime.MainActivity
+     ```
+- **Option B — Download the macOS `arm64` CLI + Android runtime from `v0.5.0`:**
+  1. Download `electron2apk-macos-arm64` and `libelectron2apk_rt.so` from the [v0.5.0 release](https://github.com/praveenkumarpranjal/electron2apk/releases/tag/v0.5.0) and verify `SHA256SUMS`.
+  2. Clone this repository (for `examples/voltpad`), make the CLI executable, and run `doctor`, `inspect`, `pack-asar`, and `build`:
+     ```bash
+     chmod +x electron2apk-macos-arm64
+     ./electron2apk-macos-arm64 doctor
+     ./electron2apk-macos-arm64 inspect examples/voltpad
+     ./electron2apk-macos-arm64 pack-asar examples/voltpad -o dist/voltpad.asar
+     ./electron2apk-macos-arm64 build dist/voltpad.asar -o dist/voltpad.apk \
+       --package dev.kirowin.voltpad --name "VoltPad" --runtime-so ./libelectron2apk_rt.so
+     ```
+- **Option C — Build from source:** See [Fresh Checkout Build (Apple Silicon macOS → Android `arm64-v8a`)](#fresh-checkout-build-apple-silicon-macos--android-arm64-v8a) or [Fresh Checkout Build on Windows x64](#fresh-checkout-build-on-windows-x64).
+
+### Submission links
+
+- **Demo video:** _[Demo video link — to be added by owner before cutoff]_
+- **Release (`v0.5.0`):** [github.com/praveenkumarpranjal/electron2apk/releases/tag/v0.5.0](https://github.com/praveenkumarpranjal/electron2apk/releases/tag/v0.5.0)
+- **Kiro submission write-up:** [docs/KIROWEEN_SUBMISSION.md](docs/KIROWEEN_SUBMISSION.md)
+- **Kiro evidence log:** [docs/KIRO_USAGE.md](docs/KIRO_USAGE.md)
+- **Tracked Kiro workspace (`.kiro/`):** [.kiro/](.kiro/)
+- **Emulator release verification evidence:** [docs/evidence/2026-12-04-release/](docs/evidence/2026-12-04-release/)
+
+### Known limitations
+
+- **Physical-device verification for `v0.5.0` is pending:** The touch-layer, QR ship, inspector, and `v0.5.0` APK checks were verified on the Android 15 `arm64` emulator (`sdk_gphone64_arm64`, WebView 124), not a physical phone. Camera QR scanning, system package-installer prompts, and physical haptics were not exercised.
+- **Touch overlay (`--touch`, opt-in):**
+  - The fixed touch overlay pill covers VoltPad's terminal **Run** button.
+  - The injected overlay script is `7,771` bytes against the `5,877`-byte bridge budget (see [.kiro/steering/webview-budget.md](.kiro/steering/webview-budget.md)).
+  - Long-press vibrates twice (50 ms apart) because both the overlay and Chromium's cancelled-`contextmenu` haptic fire, and long-press on text also triggers native text selection.
+- **Default build (`--touch` off):** Long-press fires `contextmenu` twice (pre-existing: native trusted event plus mobile-adapt hook).
+- **Startup errors:** When `main.js` throws at startup, the app logs `Electron2ApkRt: main-process startup error` to logcat and displays a blank screen instead of an error page.
+
+---
+
+**`electron2apk`** (`v0.5.0`) is a Rust-powered Electron compatibility runtime and zero-Gradle Android APK compiler that runs compatible desktop Electron applications (`.asar`, macOS `.dmg`, `.zip`, `.app`, or unpacked directories) on `arm64-v8a` Android devices without bundling Node.js, Chromium, or `proot`/VMs.
 
 The compiler targets Android `arm64-v8a` from Apple Silicon macOS and x64 Windows. DMG inputs require macOS.
 
 ---
 
-## Architecture (`v0.4.0`)
+## Architecture (`v0.5.0`)
 
 Instead of shipping ~180 MB of Chromium and ~80 MB of Node.js/V8 inside every APK:
 
@@ -20,7 +72,7 @@ Instead of shipping ~180 MB of Chromium and ~80 MB of Node.js/V8 inside every AP
 | Renderer ↔ Main IPC | **Origin-restricted `WebView.createWebMessageChannel()`** (zero `@JavascriptInterface`) |
 | Native `.node` & OS APIs | **Android Adapters** (`forkpty`, `SQLiteDatabase`, `AndroidKeyStore`, Storage Access Framework) |
 
-### Key Capabilities Added in `v0.4.0`
+### Key Capabilities (`v0.4.0` → `v0.5.0`)
 1. **Engine-Level Origin-Restricted IPC & Strict CSP (`MainActivity.java`)**:
    - Eliminated `@JavascriptInterface` (`addJavascriptInterface`) completely so subframes and untrusted contexts have **zero** bridge surface at the Chromium engine level.
    - All `ipcRenderer` / `ipcMain` traffic travels over `WebView.createWebMessageChannel()` transferred exclusively to `https://appassets.electron2apk.local` (`ev.source === null` + per-launch random handshake secret + capture-phase listener).

@@ -1,0 +1,2 @@
+--------- beginning of main
+12-04 23:22:20.042 10074 10131 I Electron2ApkRt: Initialized Electron main.js -> title='VoltPad' entry='renderer/index.html'

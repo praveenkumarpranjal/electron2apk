@@ -405,8 +405,9 @@ fn repair_module(
             reused = Some((hit.key, hit.confidence));
         }
     }
-    let attempt_range = if reused.is_some() { 1..=0 } else { 1..=max_attempts.max(1) };
-    for attempt in attempt_range {
+    // A reused registry adapter already passed this application's tests: generate nothing.
+    let attempts = if reused.is_some() { 0 } else { max_attempts.max(1) };
+    for attempt in 1..=attempts {
         let adir = mdir.join(format!("attempt-{attempt}"));
         fs::create_dir_all(&adir).map_err(|e| e.to_string())?;
         let out_path = adir.join("adapter.js");

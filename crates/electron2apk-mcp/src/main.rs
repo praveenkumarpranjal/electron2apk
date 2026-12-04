@@ -188,10 +188,7 @@ impl Workspace {
                 }
                 cmd.args(["-s", "Electron2Apk:V", "Electron2ApkRt:V", "E2aInspector:V"]);
                 let raw = run(&mut cmd, &self.0, Duration::from_secs(15))?;
-                let mut records: Vec<_> = raw.lines().filter(|line| line.contains(filter))
-                    .filter_map(redact_logcat).rev().take(lines).collect();
-                records.reverse();
-                return Ok(records.join("\n"));
+                return Ok(select_logcat(&raw, filter, lines).join("\n"));
             }
             "registry_search" | "registry_verify" => {
                 let registry = self.existing(required("registry")?)?;
@@ -255,6 +252,15 @@ fn symbol(value: &Value) -> String {
         return text.to_owned();
     }
     "[redacted]".into()
+}
+
+/// The filter applies to the redacted record, never the raw line: matching raw text would let a
+/// client recover redacted content one probe at a time.
+fn select_logcat(raw: &str, filter: &str, lines: usize) -> Vec<String> {
+    let mut records: Vec<_> = raw.lines().filter_map(redact_logcat)
+        .filter(|record| record.contains(filter)).rev().take(lines).collect();
+    records.reverse();
+    records
 }
 
 fn redact_logcat(line: &str) -> Option<String> {
@@ -400,6 +406,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logcat_filter_cannot_probe_redacted_text() {
+        let raw = "E/Electron2ApkRt( 8141): main.js error: Error: api_key=sk-12345\n\
+                   I/Electron2Apk( 8141): WebMessageChannel bound exclusively to origin https://appassets.electron2apk.local\n\
+                   I/OtherApp( 9000): main.js error: sk-12345\n";
+        // Probing for text that only exists in the hidden part of a line must reveal nothing.
+        for probe in ["sk-12345", "api_key", "sk-1", "appassets"] {
+            assert!(select_logcat(raw, probe, 50).is_empty(), "probe {probe:?} matched redacted text");
+        }
+        assert_eq!(select_logcat(raw, "startup error", 50), ["Electron2ApkRt: main-process startup error"]);
+        assert_eq!(select_logcat(raw, "", 50).len(), 2, "foreign tags stay excluded");
+        assert_eq!(select_logcat(raw, "", 1), ["Electron2Apk: origin-bound WebMessageChannel attached"]);
+    }
 
     #[test]
     fn safe_token_blocks_flags_and_path_tricks() {

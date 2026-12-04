@@ -217,3 +217,51 @@ impl BloatSizes {
         (self.input != 0).then(|| (1.0 - self.apk as f64 / self.input as f64) * 100.0)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(20))]
+
+        #[test]
+        fn pbt_bloat_from_artifact_bytes(
+            main_bytes in prop::collection::vec(any::<u8>(), 1..512),
+            rt_bytes in prop::collection::vec(any::<u8>(), 16..1024),
+        ) {
+            let tmp = tempfile::tempdir().unwrap();
+            let app_dir = tmp.path().join("app");
+            fs::create_dir_all(&app_dir).unwrap();
+            let pkg = br#"{"name":"bloat-test","main":"main.js"}"#;
+            fs::write(app_dir.join("package.json"), pkg).unwrap();
+            fs::write(app_dir.join("main.js"), &main_bytes).unwrap();
+
+            let apk_path = tmp.path().join("out.apk");
+            {
+                let f = File::create(&apk_path).unwrap();
+                let mut zw = ZipWriter::new(f);
+                zw.start_file("lib/arm64-v8a/libelectron2apk_rt.so", SimpleFileOptions::default()).unwrap();
+                zw.write_all(&rt_bytes).unwrap();
+                zw.finish().unwrap();
+            }
+
+            let expected_input = (pkg.len() + main_bytes.len()) as u64;
+            let expected_apk = fs::metadata(&apk_path).unwrap().len();
+            let sizes = measure_bloat(&app_dir, &apk_path).unwrap();
+            prop_assert_eq!(sizes.input, expected_input);
+            prop_assert_eq!(sizes.extracted, expected_input);
+            prop_assert_eq!(sizes.apk, expected_apk);
+            prop_assert_eq!(sizes.runtime, rt_bytes.len() as u64);
+            let expected_red = (1.0 - expected_apk as f64 / expected_input as f64) * 100.0;
+            prop_assert!((sizes.reduction().unwrap() - expected_red).abs() < 1e-9);
+
+            let zero = BloatSizes { input: 0, extracted: 0, apk: expected_apk, runtime: rt_bytes.len() as u64 };
+            prop_assert!(zero.reduction().is_none());
+        }
+    }
+}

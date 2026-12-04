@@ -2,14 +2,13 @@ mod adapters;
 mod bootstrap;
 mod engine;
 pub mod gaps;
-mod ipc_policy;
-#[cfg(target_os = "android")]
-mod memory;
+pub mod ipc_policy;
+pub mod memory;
 mod module_loader;
 #[cfg(all(feature = "pty", unix))]
 mod pty;
 pub mod session;
-mod touch;
+pub mod touch;
 
 pub use gaps::{CompatGap, GapEvent};
 
@@ -22,6 +21,7 @@ pub const ADAPTERS_MANIFEST_NAME: &str = "manifest.json";
 use base64::Engine as _;
 use boa_engine::builtins::promise::PromiseState;
 use boa_engine::module::Module;
+use boa_engine::object::builtins::{JsArrayBuffer, JsTypedArray, JsUint8Array};
 use boa_engine::{
     js_string, object::ObjectInitializer, property::Attribute, Context, JsArgs, JsError,
     JsNativeError, JsResult, JsValue, NativeFunction, Source,
@@ -93,6 +93,9 @@ pub struct TelemetrySnapshot {
     pub compat_gaps_count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_heap_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boa_heap_bytes: Option<u64>,
+    pub boa_heap_source: &'static str,
 }
 
 enum RuntimeCmd {
@@ -382,14 +385,87 @@ fn arg_str(args: &[JsValue], idx: usize, ctx: &mut Context) -> JsResult<String> 
 fn host_read_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let path_str = arg_str(args, 0, ctx)?;
     let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
-    let content = fs::read_to_string(&path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            js_err(format!("ENOENT: no such file or directory, open '{}'", path.display()))
-        } else {
-            js_err(format!("IO error reading {}: {e}", path.display()))
-        }
-    })?;
-    Ok(JsValue::from(js_string!(content)))
+    if path.is_dir() {
+        return Err(js_err("EISDIR: illegal operation on a directory, read"));
+    }
+    // Node decodes invalid UTF-8 as U+FFFD instead of throwing; match that.
+    let bytes = fs::read(&path).map_err(|e| js_err(fs_error(&e)))?;
+    let content = String::from_utf8_lossy(&bytes);
+    Ok(JsValue::from(js_string!(content.as_ref())))
+}
+
+fn extract_typed_bytes(val: &JsValue, ctx: &mut Context) -> JsResult<Vec<u8>> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| js_err("Expected Uint8Array or TypedArray"))?;
+    let ta = JsTypedArray::from_object(obj.clone())?;
+    let offset = ta.byte_offset(ctx)?;
+    let len = ta.byte_length(ctx)?;
+    let buf_val = ta.buffer(ctx)?;
+    let buf_obj = buf_val
+        .as_object()
+        .ok_or_else(|| js_err("TypedArray missing ArrayBuffer"))?;
+    let ab = JsArrayBuffer::from_object(buf_obj.clone())?;
+    let data = ab
+        .data()
+        .ok_or_else(|| js_err("Detached ArrayBuffer"))?;
+    let end = offset.saturating_add(len).min(data.len());
+    Ok(data[offset.min(end)..end].to_vec())
+}
+
+fn bytes_to_uint8_array(bytes: Vec<u8>, ctx: &mut Context) -> JsResult<JsValue> {
+    let ab = JsArrayBuffer::from_byte_block(bytes, ctx)?;
+    let u8a = JsUint8Array::from_array_buffer(ab, ctx)?;
+    Ok(u8a.into())
+}
+
+fn host_read_file_bytes(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let path_str = arg_str(args, 0, ctx)?;
+    let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
+    if path.is_dir() {
+        return Err(js_err("EISDIR: cannot read directory as a file"));
+    }
+    let bytes = fs::read(&path).map_err(|error| js_err(fs_error(&error)))?;
+    bytes_to_uint8_array(bytes, ctx)
+}
+
+fn host_write_file_bytes(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let path_str = arg_str(args, 0, ctx)?;
+    let bytes = extract_typed_bytes(args.get_or_undefined(1), ctx)?;
+    let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
+    if path.is_dir() {
+        return Err(js_err("EISDIR: illegal operation on a directory, open"));
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| js_err(fs_error(&e)))?;
+    }
+    fs::write(&path, &bytes).map_err(|e| js_err(fs_error(&e)))?;
+    adapters::sync_saf_path(&path.to_string_lossy()).map_err(js_err)?;
+    Ok(JsValue::from(true))
+}
+
+fn host_bytes_to_b64(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let bytes = extract_typed_bytes(args.get_or_undefined(0), ctx)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(JsValue::from(js_string!(b64)))
+}
+
+fn host_b64_to_bytes(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let raw = arg_str(args, 0, ctx)?;
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+        .collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(cleaned.as_bytes())
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(cleaned.trim_end_matches('=').as_bytes()))
+        .unwrap_or_default();
+    bytes_to_uint8_array(bytes, ctx)
+}
+
+fn host_sha256_typed(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let bytes = extract_typed_bytes(args.get_or_undefined(0), ctx)?;
+    Ok(JsValue::from(js_string!(format!("{:x}", Sha256::digest(&bytes)))))
 }
 
 fn host_read_file_b64(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -407,6 +483,9 @@ fn host_write_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult
     let path_str = arg_str(args, 0, ctx)?;
     let content = arg_str(args, 1, ctx)?;
     let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
+    if path.is_dir() {
+        return Err(js_err("EISDIR: illegal operation on a directory, open"));
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| js_err(fs_error(&e)))?;
     }
@@ -422,6 +501,9 @@ fn host_write_file_b64(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
         .decode(b64.as_bytes())
         .map_err(|e| js_err(format!("writeFileB64 decode error: {e}")))?;
     let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
+    if path.is_dir() {
+        return Err(js_err("EISDIR: illegal operation on a directory, open"));
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| js_err(fs_error(&e)))?;
     }
@@ -434,6 +516,9 @@ fn host_append_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResul
     let path_str = arg_str(args, 0, ctx)?;
     let content = arg_str(args, 1, ctx)?;
     let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
+    if path.is_dir() {
+        return Err(js_err("EISDIR: illegal operation on a directory, open"));
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| js_err(fs_error(&e)))?;
     }
@@ -501,28 +586,19 @@ fn host_exists(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
 fn host_realpath(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let path_str = arg_str(args, 0, ctx)?;
     let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
-    let canon = fs::canonicalize(&path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            js_err(format!("ENOENT: no such file or directory, lstat '{}'", path.display()))
-        } else {
-            js_err(format!("realpath error on {}: {e}", path.display()))
-        }
-    })?;
+    let canon = fs::canonicalize(&path).map_err(|e| js_err(fs_error(&e)))?;
     Ok(JsValue::from(js_string!(canon.to_string_lossy().into_owned())))
 }
 
 fn host_readdir(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let path_str = arg_str(args, 0, ctx)?;
     let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
+    if path.is_file() {
+        return Err(js_err("ENOTDIR: not a directory, scandir"));
+    }
     let mut names = Vec::new();
-    for entry in fs::read_dir(&path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            js_err(format!("ENOENT: no such file or directory, scandir '{}'", path.display()))
-        } else {
-            js_err(e.to_string())
-        }
-    })? {
-        let entry = entry.map_err(|e| js_err(e.to_string()))?;
+    for entry in fs::read_dir(&path).map_err(|e| js_err(fs_error(&e)))? {
+        let entry = entry.map_err(|e| js_err(fs_error(&e)))?;
         names.push(entry.file_name().to_string_lossy().into_owned());
     }
     names.sort();
@@ -549,9 +625,9 @@ fn host_unlink(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
         )));
     }
     if path.is_dir() {
-        fs::remove_dir_all(&path).map_err(|e| js_err(e.to_string()))?;
+        fs::remove_dir_all(&path).map_err(|e| js_err(fs_error(&e)))?;
     } else {
-        fs::remove_file(&path).map_err(|e| js_err(e.to_string()))?;
+        fs::remove_file(&path).map_err(|e| js_err(fs_error(&e)))?;
     }
     Ok(JsValue::from(true))
 }
@@ -559,13 +635,7 @@ fn host_unlink(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
 fn host_stat(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let path_str = arg_str(args, 0, ctx)?;
     let path = with_state(|s| resolve_sandbox_path(s, &path_str)).map_err(js_err)?;
-    let meta = fs::symlink_metadata(&path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            js_err(format!("ENOENT: no such file or directory, stat '{}'", path.display()))
-        } else {
-            js_err(e.to_string())
-        }
-    })?;
+    let meta = fs::symlink_metadata(&path).map_err(|e| js_err(fs_error(&e)))?;
     let mtime_ms = meta
         .modified()
         .ok()
@@ -1298,8 +1368,13 @@ fn register_host_bindings(ctx: &mut Context) -> JsResult<()> {
         .function(NativeFunction::from_fn_ptr(host_accelerator), js_string!("accelerator"), 1)
         .function(NativeFunction::from_fn_ptr(host_read_file), js_string!("readFile"), 1)
         .function(NativeFunction::from_fn_ptr(host_read_file_b64), js_string!("readFileB64"), 1)
+        .function(NativeFunction::from_fn_ptr(host_read_file_bytes), js_string!("readFileBytes"), 1)
         .function(NativeFunction::from_fn_ptr(host_write_file), js_string!("writeFile"), 2)
         .function(NativeFunction::from_fn_ptr(host_write_file_b64), js_string!("writeFileB64"), 2)
+        .function(NativeFunction::from_fn_ptr(host_write_file_bytes), js_string!("writeFileBytes"), 2)
+        .function(NativeFunction::from_fn_ptr(host_bytes_to_b64), js_string!("bytesToB64"), 1)
+        .function(NativeFunction::from_fn_ptr(host_b64_to_bytes), js_string!("b64ToBytes"), 1)
+        .function(NativeFunction::from_fn_ptr(host_sha256_typed), js_string!("sha256Typed"), 1)
         .function(NativeFunction::from_fn_ptr(host_append_file), js_string!("appendFile"), 2)
         .function(NativeFunction::from_fn_ptr(host_rename), js_string!("rename"), 2)
         .function(NativeFunction::from_fn_ptr(host_copy_file), js_string!("copyFile"), 2)
@@ -1378,6 +1453,7 @@ impl BoaMainEngine {
             let _ = reply.send(ipc_failure("Runtime not initialized"));
             return None;
         };
+        let _boa_scope = memory::BoaScopeGuard::enter();
         let started = Instant::now();
         let id = with_state(|state| {
             let id = state.next_req_id;
@@ -1464,6 +1540,7 @@ impl JsMainEngine for BoaMainEngine {
             s.compat_gaps.clear();
         });
 
+        let _boa_scope = memory::BoaScopeGuard::enter();
         let loader = Rc::new(E2AModuleLoader::new(app_dir.clone()));
         let mut ctx = match Context::builder().module_loader(loader.clone()).build() {
             Ok(c) => c,
@@ -1571,6 +1648,7 @@ impl JsMainEngine for BoaMainEngine {
             return;
         }
         if let Some(ref mut ctx) = self.ctx {
+            let _boa_scope = memory::BoaScopeGuard::enter();
             let call_js = format!(
                 "globalThis.__e2aSend({}, {});",
                 serde_json::to_string(&channel).unwrap_or_else(|_| "\"\"".into()),
@@ -1588,6 +1666,7 @@ impl JsMainEngine for BoaMainEngine {
             return;
         }
         if let Some(ref mut ctx) = self.ctx {
+            let _boa_scope = memory::BoaScopeGuard::enter();
             let json = serde_json::to_string(&expired_ids).unwrap_or_else(|_| "[]".into());
             let call_js = format!("globalThis.__e2aFireTimers && globalThis.__e2aFireTimers({json});");
             if let Err(e) = ctx.eval(Source::from_bytes(call_js.as_bytes())) {
@@ -1600,6 +1679,7 @@ impl JsMainEngine for BoaMainEngine {
     #[cfg(all(feature = "pty", unix))]
     fn on_pty_data(&mut self, id: u32, data: String) {
         if let Some(ref mut ctx) = self.ctx {
+            let _boa_scope = memory::BoaScopeGuard::enter();
             let call_js = format!(
                 "globalThis.__e2aPtyData && globalThis.__e2aPtyData({id}, {});",
                 serde_json::to_string(&data).unwrap_or_else(|_| "\"\"".into()),
@@ -2072,10 +2152,9 @@ pub fn runtime_get_telemetry() -> TelemetrySnapshot {
     let last = bridge.last_ipc_us.load(Ordering::Relaxed);
     let avg = if count > 0 { total / count } else { 0 };
     TelemetrySnapshot {
-        #[cfg(target_os = "android")]
-        runtime_heap_bytes: Some(memory::allocated_bytes()),
-        #[cfg(not(target_os = "android"))]
-        runtime_heap_bytes: None,
+        runtime_heap_bytes: memory::allocated_bytes(),
+        boa_heap_bytes: memory::boa_allocated_bytes(),
+        boa_heap_source: if memory::INSTALLED { "boa-scope-attributed-allocator" } else { "unavailable" },
         engine: "Rust + Boa TC39 ESM (WebMessageChannel)".into(),
         vm_rss_kb: rss_kb,
         threads,

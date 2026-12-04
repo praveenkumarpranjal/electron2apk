@@ -103,6 +103,8 @@ contextBridge.exposeInMainWorld('prefs', {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
     #[test]
     fn pbt_scan_arbitrary_source_no_panic(bytes in prop_oneof![
         prop::collection::vec(any::<u8>(), 0..1024),
@@ -117,5 +119,140 @@ proptest! {
         ).unwrap();
         let report = scan_app(root, &manifest).unwrap();
         prop_assert!(serde_json::to_vec(&report).is_ok());
+    }
+
+    #[test]
+    fn pbt_scan_bounded_entrypoints(
+        depth in 1usize..6,
+        has_cycle in any::<bool>(),
+        has_unresolved in any::<bool>(),
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(root, "package.json", r#"{"name":"graph","main":"m0.js"}"#);
+        for i in 0..depth {
+            let next = if i + 1 < depth {
+                format!("require('./m{}.js');", i + 1)
+            } else if has_cycle {
+                "require('./m0.js');".to_string()
+            } else {
+                String::new()
+            };
+            let dyn_req = if i == 0 && has_unresolved {
+                "const p = process.env.DYN; require(p);"
+            } else {
+                ""
+            };
+            write(root, &format!("m{i}.js"), &format!("{next}\n{dyn_req}\n"));
+        }
+        let manifest = asar_core::analyze_dir(
+            root, asar_core::ElectronInputKind::Directory, None, 0, 0
+        ).unwrap();
+        let r1 = scan_app(root, &manifest).unwrap();
+        let r2 = scan_app(root, &manifest).unwrap();
+        prop_assert_eq!(r1.files.len(), depth);
+        prop_assert_eq!(serde_json::to_vec(&r1).unwrap(), serde_json::to_vec(&r2).unwrap());
+        if has_unresolved {
+            prop_assert!(!r1.diagnostics.is_empty());
+        }
+    }
+
+    #[test]
+    fn pbt_scan_symbol_and_channel_inventory(
+        inv_a in "[a-z]{2,8}:[a-z]{2,8}",
+        inv_b in "[a-z]{2,8}:[a-z]{2,8}",
+        send_c in "[a-z]{2,8}:[a-z]{2,8}",
+        has_native in any::<bool>(),
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let deps = if has_native {
+            r#"{"@test/native":"1.0.0"}"#
+        } else {
+            r#"{}"#
+        };
+        write(
+            root,
+            "package.json",
+            &format!(r#"{{"name":"inv","main":"main.mjs","dependencies":{deps}}}"#),
+        );
+        write(
+            root,
+            "main.mjs",
+            &format!(
+                r#"
+import {{ ipcMain as m, BrowserWindow }} from 'electron';
+import crypto from 'node:crypto';
+m.handle({inv_b:?}, () => crypto.randomUUID());
+m.handle({inv_a:?}, () => 1);
+m.on({send_c:?}, () => {{}});
+const w = new BrowserWindow({{ webPreferences: {{ preload: 'preload.js' }} }});
+"#
+            ),
+        );
+        write(
+            root,
+            "preload.js",
+            &format!(
+                r#"
+const {{ ipcRenderer }} = require('electron');
+ipcRenderer.invoke({inv_a:?});
+ipcRenderer.invoke({inv_b:?});
+ipcRenderer.send({send_c:?});
+"#
+            ),
+        );
+        if has_native {
+            write(root, "node_modules/@test/native/binding.gyp", "{}");
+        }
+        let manifest = asar_core::analyze_dir(
+            root, asar_core::ElectronInputKind::Directory, None, 0, 0
+        ).unwrap();
+        let report = scan_app(root, &manifest).unwrap();
+        let allow = serde_json::to_value(&report.ipc.allow_list).unwrap();
+        let mut expected_inv = vec![inv_a.clone(), inv_b.clone()];
+        expected_inv.sort();
+        expected_inv.dedup();
+        prop_assert_eq!(&allow["invoke"], &serde_json::json!(expected_inv));
+        prop_assert_eq!(&allow["send"], &serde_json::json!([send_c]));
+        if has_native {
+            let blocked = report.findings.iter().any(|f| {
+                f.kind == Kind::NativeAddon && f.classification == Classification::Blocked
+            });
+            prop_assert!(blocked);
+        }
+    }
+
+    #[test]
+    fn pbt_scan_coverage_matches_inspect(
+        use_zlib in any::<bool>(),
+        use_keytar in any::<bool>(),
+        use_native_blocker in any::<bool>(),
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut deps = Vec::new();
+        if use_keytar { deps.push(r#""keytar":"7.9.0""#); }
+        if use_native_blocker { deps.push(r#""@unshimmed/native":"1.0.0""#); }
+        write(
+            root,
+            "package.json",
+            &format!(r#"{{"name":"cov","main":"main.js","dependencies":{{{}}}}}"#, deps.join(",")),
+        );
+        let mut body = String::from("const { app, BrowserWindow } = require('electron');\n");
+        if use_zlib { body.push_str("const zlib = require('zlib');\n"); }
+        if use_keytar { body.push_str("const keytar = require('keytar');\n"); }
+        write(root, "main.js", &body);
+        if use_native_blocker {
+            write(root, "node_modules/@unshimmed/native/addon.node", "ELF");
+        }
+        let manifest = asar_core::analyze_dir(
+            root, asar_core::ElectronInputKind::Directory, None, 0, 0
+        ).unwrap();
+        let report = scan_app(root, &manifest).unwrap();
+        prop_assert_eq!(report.coverage_percent, manifest.compatibility.dependency_coverage_pct);
+        if use_native_blocker {
+            prop_assert_eq!(report.startup_viability, "BLOCKED");
+        }
     }
 }

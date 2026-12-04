@@ -16,6 +16,8 @@ pty = []
 sqlite = []
 keytar = []
 zlib = ["dep:flate2"]
+# Install the counting global allocator on non-Android hosts (Android always installs it).
+heap-telemetry = []
 
 [dependencies]
 base64 = "0.22"

@@ -27,6 +27,8 @@ enum Event {
         app_pss_kb: u64,
         #[serde(rename = "runtimeHeapBytes")]
         runtime_heap_bytes: Option<u64>,
+        #[serde(default, rename = "boaHeapBytes")]
+        boa_heap_bytes: Option<u64>,
     },
 }
 
@@ -62,16 +64,20 @@ struct Summary {
     recent: VecDeque<(Instant, Event)>,
     pss: VecDeque<u64>,
     heap: Option<u64>,
+    boa_heap: Option<u64>,
     started: Option<Instant>,
 }
 
 impl Summary {
     fn add(&mut self, observation: Event, now: Instant) {
         self.started.get_or_insert(now);
-        if let Event::Memory { app_pss_kb, runtime_heap_bytes } = observation {
+        if let Event::Memory { app_pss_kb, runtime_heap_bytes, boa_heap_bytes } = observation {
             self.pss.push_back(app_pss_kb);
             if self.pss.len() > 40 { self.pss.pop_front(); }
             self.heap = runtime_heap_bytes;
+            if boa_heap_bytes.is_some() {
+                self.boa_heap = boa_heap_bytes;
+            }
         } else {
             self.recent.push_back((now, observation));
             if self.recent.len() > 4096 { self.recent.pop_front(); }
@@ -99,6 +105,7 @@ impl Summary {
         }
         println!("App PSS                {} {}", self.pss.back().map_or_else(|| "unavailable".into(), |n| format!("{n} KiB")), sparkline(&self.pss));
         println!("Rust allocator heap    {}", self.heap.map_or_else(|| "unavailable".into(), |n| format!("{n} bytes")));
+        println!("Boa JS heap            {}", self.boa_heap.map_or_else(|| "unavailable".into(), |n| format!("{n} bytes (Boa call-scope attribution)")));
         println!("\n{:<18} {:<24} {:<15} {:<9} {:>8} {:>12} {:>12} Result", "ID", "Channel", "Direction", "Operation", "Bytes", "Renderer µs", "Handler µs");
         for (_, event) in self.recent.iter().rev().take(10) {
             if let Event::Ipc { id, channel, direction, operation, payload_bytes, round_trip_us, handler_us, ok } = event {
@@ -159,6 +166,38 @@ mod tests {
             let tail = percentile(values.iter().copied(), 95).unwrap();
             prop_assert!(mid <= tail);
             prop_assert!(values.contains(&mid) && values.contains(&tail));
+        }
+
+        #[test]
+        fn pbt_inspector_bounded_event_recording(
+            count in 1usize..120,
+            oversized_pad in 4100usize..4300,
+            boa_bytes in 1024u64..10_000_000,
+        ) {
+            let mut summary = Summary::default();
+            let base = Instant::now();
+            for i in 0..count {
+                let line = format!(
+                    r#"I/E2aInspector( 1234): {{"type":"ipc","id":"req-{i}","channel":"notes:list","direction":"rendererToMain","operation":"invoke","payloadBytes":32,"roundTripUs":400,"handlerUs":120,"ok":true}}"#
+                );
+                let parsed = event(&line).expect("valid inspector record");
+                summary.add(parsed, base);
+            }
+            prop_assert!(summary.recent.len() <= 4096);
+            prop_assert_eq!(summary.recent.len(), count);
+
+            // Oversized records (> 4096 bytes) and non-E2aInspector tags must be rejected
+            let huge = format!(r#"{{"type":"ipc","id":"{}","channel":"c","direction":"d","operation":"o","payloadBytes":1,"ok":true}}"#, "x".repeat(oversized_pad));
+            prop_assert!(event(&huge).is_none());
+            let other_line = r#"I/OtherTag( 1234): {"type":"memory","appPssKb":100}"#;
+            prop_assert!(event(other_line).is_none());
+
+            let mem_line = format!(
+                r#"I/E2aInspector( 1234): {{"type":"memory","appPssKb":51200,"runtimeHeapBytes":204800,"boaHeapBytes":{boa_bytes}}}"#
+            );
+            summary.add(event(&mem_line).unwrap(), base);
+            prop_assert_eq!(summary.boa_heap, Some(boa_bytes));
+            prop_assert_eq!(summary.heap, Some(204800));
         }
     }
 }

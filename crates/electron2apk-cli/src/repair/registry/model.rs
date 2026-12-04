@@ -11,7 +11,162 @@ use sha2::{Digest, Sha256};
 
 pub const ENTRY_SCHEMA: &str = "e2a.registry.entry/v1";
 pub const STATE_SCHEMA: &str = "e2a.registry.state/v1";
+pub const DELEGATION_SCHEMA: &str = "e2a.registry.delegation/v1";
+pub const ENCRYPTED_KEY_SCHEMA: &str = "e2a.key.encrypted/v1";
 pub const ALGORITHM: &str = "ed25519";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegationCert {
+    pub schema: String,
+    pub delegator_key_id: String,
+    pub delegator_public_key: String,
+    pub delegate_key_id: String,
+    pub delegate_public_key: String,
+    /// Module slug prefix (e.g. `electron-`) or `*` for all adapters.
+    pub scope: String,
+    pub created_at: u64,
+    pub expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<Signature>,
+}
+
+impl DelegationCert {
+    pub fn signing_bytes(&self) -> Result<Vec<u8>, String> {
+        let mut unsigned = self.clone();
+        unsigned.signature = None;
+        let v = serde_json::to_value(&unsigned).map_err(|e| e.to_string())?;
+        Ok(canonical_json(&v).into_bytes())
+    }
+
+    pub fn sign(&mut self, delegator: &SigningKey) -> Result<(), String> {
+        let vk = delegator.verifying_key();
+        self.delegator_key_id = key_id(&vk);
+        self.delegator_public_key = hex_encode(vk.as_bytes());
+        self.signature = None;
+        let bytes = self.signing_bytes()?;
+        self.signature = Some(Signature {
+            algorithm: ALGORITHM.into(),
+            key_id: key_id(&vk),
+            value: hex_encode(&delegator.sign(&bytes).to_bytes()),
+        });
+        Ok(())
+    }
+
+    pub fn verify(&self, trusted_root: &VerifyingKey, now: u64, module_id: &str) -> Result<VerifyingKey, String> {
+        if self.schema != DELEGATION_SCHEMA {
+            return Err("invalid delegation schema".into());
+        }
+        if now > self.expires_at {
+            return Err("delegation certificate has expired".into());
+        }
+        if self.scope != "*" {
+            let prefix = self.scope.trim_end_matches('*');
+            if !module_id.starts_with(prefix) {
+                return Err(format!("module '{module_id}' outside delegation scope '{}'", self.scope));
+            }
+        }
+        if key_id(trusted_root) != self.delegator_key_id {
+            return Err("delegator key id mismatch".into());
+        }
+        let sig = self.signature.as_ref().ok_or("delegation is unsigned")?;
+        let raw = hex_decode(&sig.value).ok_or("delegation signature is not hex")?;
+        let arr: [u8; 64] = raw.try_into().map_err(|_| "delegation signature length")?;
+        trusted_root
+            .verify(&self.signing_bytes()?, &EdSignature::from_bytes(&arr))
+            .map_err(|_| "invalid delegation signature".to_string())?;
+        let delegate_vk = parse_verifying_key(&self.delegate_public_key)?;
+        if key_id(&delegate_vk) != self.delegate_key_id {
+            return Err("delegate key id mismatch".into());
+        }
+        Ok(delegate_vk)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EncryptedKeyEnvelope {
+    pub schema: String,
+    /// Always `argon2id` (RFC 9106) for this schema.
+    pub kdf: String,
+    pub m_cost_kib: u32,
+    pub t_cost: u32,
+    pub p_cost: u32,
+    pub salt_hex: String,
+    pub nonce_hex: String,
+    pub ciphertext_hex: String,
+}
+
+const KDF_ARGON2ID: &str = "argon2id";
+/// OWASP-recommended Argon2id baseline (19 MiB, 2 passes, 1 lane), as in argon2's defaults.
+const ARGON2_M_COST_KIB: u32 = 19 * 1024;
+const ARGON2_T_COST: u32 = 2;
+const ARGON2_P_COST: u32 = 1;
+
+fn derive_aead_key(passphrase: &str, salt: &[u8], m_cost: u32, t_cost: u32, p_cost: u32) -> Result<[u8; 32], String> {
+    use argon2::{Algorithm, Argon2, Params, Version};
+    // Bound attacker-controlled envelope parameters so a crafted file cannot demand huge memory.
+    if m_cost > 1024 * 1024 || t_cost > 16 || p_cost > 8 {
+        return Err("encrypted key envelope KDF parameters exceed allowed bounds".into());
+    }
+    let params = Params::new(m_cost, t_cost, p_cost, Some(32)).map_err(|e| format!("invalid Argon2 parameters: {e}"))?;
+    let mut out = [0u8; 32];
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(passphrase.as_bytes(), salt, &mut out)
+        .map_err(|e| format!("Argon2id key derivation failed: {e}"))?;
+    Ok(out)
+}
+
+pub fn encrypt_signing_key(key: &SigningKey, passphrase: &str) -> Result<EncryptedKeyEnvelope, String> {
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+    if passphrase.is_empty() {
+        return Err("Key passphrase must not be empty".into());
+    }
+    let mut salt = [0u8; 16];
+    let mut nonce_bytes = [0u8; 12];
+    getrandom::fill(&mut salt).map_err(|e| e.to_string())?;
+    getrandom::fill(&mut nonce_bytes).map_err(|e| e.to_string())?;
+    let derived = derive_aead_key(passphrase, &salt, ARGON2_M_COST_KIB, ARGON2_T_COST, ARGON2_P_COST)?;
+    let cipher = ChaCha20Poly1305::new((&derived).into());
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), key.to_bytes().as_ref())
+        .map_err(|_| "AEAD key encryption failed".to_string())?;
+    Ok(EncryptedKeyEnvelope {
+        schema: ENCRYPTED_KEY_SCHEMA.into(),
+        kdf: KDF_ARGON2ID.into(),
+        m_cost_kib: ARGON2_M_COST_KIB,
+        t_cost: ARGON2_T_COST,
+        p_cost: ARGON2_P_COST,
+        salt_hex: hex_encode(&salt),
+        nonce_hex: hex_encode(&nonce_bytes),
+        ciphertext_hex: hex_encode(&ct),
+    })
+}
+
+pub fn decrypt_signing_key(env: &EncryptedKeyEnvelope, passphrase: &str) -> Result<SigningKey, String> {
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+    if env.schema != ENCRYPTED_KEY_SCHEMA {
+        return Err(format!("Unsupported encrypted key schema '{}'", env.schema));
+    }
+    if env.kdf != KDF_ARGON2ID {
+        return Err(format!("Unsupported key derivation function '{}'", env.kdf));
+    }
+    let salt = hex_decode(&env.salt_hex).ok_or("invalid salt hex")?;
+    let nonce_bytes = hex_decode(&env.nonce_hex).ok_or("invalid nonce hex")?;
+    if nonce_bytes.len() != 12 {
+        return Err("invalid AEAD nonce length".into());
+    }
+    let ct = hex_decode(&env.ciphertext_hex).ok_or("invalid ciphertext hex")?;
+    let derived = derive_aead_key(passphrase, &salt, env.m_cost_kib, env.t_cost, env.p_cost)?;
+    let cipher = ChaCha20Poly1305::new((&derived).into());
+    let pt = cipher
+        .decrypt(Nonce::from_slice(&nonce_bytes), ct.as_ref())
+        .map_err(|_| "Invalid signing key passphrase or corrupted key envelope".to_string())?;
+    let seed: [u8; 32] = pt.try_into().map_err(|_| "decrypted seed must be 32 bytes")?;
+    Ok(SigningKey::from_bytes(&seed))
+}
 
 /// How much the recorded evidence supports reuse. None of these classes proves semantic
 /// equivalence; `DifferentialVerified` only means the captured vectors matched a desktop reference.

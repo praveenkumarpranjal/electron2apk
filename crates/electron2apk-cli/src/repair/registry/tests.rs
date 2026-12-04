@@ -371,3 +371,188 @@ fn manifest_files_are_deterministic() {
     let b = canonical_json(&serde_json::from_str::<Value>(&serde_json::to_string(&e).unwrap()).unwrap());
     assert_eq!(a, b);
 }
+
+#[test]
+fn authenticated_http_sync_and_delegation_and_rotation() {
+    let remote = Fixture::new();
+    let ws = remote.approved_workspace("a", BODY_A);
+    remote.publish(&ws, Some("1.0.0"), &[]).unwrap();
+
+    // Rotate key on remote and publish v1.1.0 signed by rotated/delegated key
+    let (old_id, new_id) = remote.reg.rotate_key(30).unwrap();
+    assert_ne!(old_id, new_id);
+    let ws2 = remote.approved_workspace("b", "module.exports = { read(k) { return k + '-v2'; } };");
+    remote.publish(&ws2, Some("1.1.0"), &[]).unwrap();
+
+    // Serve remote registry over HTTP with bearer token
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let remote_root = remote.root().to_path_buf();
+    let server = std::thread::spawn(move || {
+        let reg = Registry::open(&remote_root).unwrap();
+        serve_http_once_or_until(listener, &reg, "secret-sync-token", 2, std::time::Duration::from_secs(5)).unwrap()
+    });
+
+    let local = Fixture::new();
+    // Trust both original root key and rotated key (or copy delegation cert)
+    for f in fs::read_dir(remote.root().join("trust")).unwrap().flatten() {
+        let dst = local.root().join("trust").join(f.file_name());
+        fs::copy(f.path(), dst).unwrap();
+    }
+
+    // Wrong token is rejected with 401 Unauthorized
+    let url = format!("http://{addr}/v1/bundle.json");
+    let bad = local.reg.sync_http(&url, Some("wrong-token"), false);
+    assert!(bad.is_err());
+
+    // Valid token imports both entries cleanly
+    let ok = local.reg.sync_http(&url, Some("secret-sync-token"), false).unwrap();
+    assert_eq!(ok.imported.len(), 2);
+    assert_eq!(server.join().unwrap(), 2);
+}
+
+#[test]
+fn real_differential_reference_publish_and_second_app_reuse() {
+    // Real desktop Node.js reference module installed under node_modules/micro-kv
+    let tmp = tempfile::tempdir().unwrap();
+    let ref_dir = tmp.path().join("ref");
+    write(&ref_dir.join("package.json"), r#"{"name":"ref","version":"1.0.0"}"#);
+    write(
+        &ref_dir.join("node_modules/micro-kv/package.json"),
+        r#"{"name":"micro-kv","version":"1.2.0","main":"index.js"}"#,
+    );
+    write(
+        &ref_dir.join("node_modules/micro-kv/index.js"),
+        r#"module.exports = { echo(x) { return String(x); } };"#,
+    );
+
+    let app_a = tmp.path().join("app-a");
+    write(
+        &app_a.join("package.json"),
+        r#"{"name":"app-a","version":"1.0.0","main":"main.js","dependencies":{"micro-kv":"^1.0.0"}}"#,
+    );
+    write(&app_a.join("node_modules/micro-kv/package.json"), r#"{"name":"micro-kv","version":"1.2.0"}"#);
+    write(
+        &app_a.join("main.js"),
+        r#"const kv = require('micro-kv'); kv.echo('hello');"#,
+    );
+
+    let reg = Registry::init(&tmp.path().join("registry")).unwrap();
+    let ws_a = tmp.path().join("ws-a");
+    crate::repair::cmd_run(&crate::repair::RunOptions {
+        input: app_a.clone(),
+        workspace: ws_a.clone(),
+        gaps_files: vec![],
+        workload: None,
+        generator: crate::repair::generator::Generator::Builtin,
+        reference_bin: None,
+        reference_dir: Some(ref_dir.clone()),
+        max_attempts: 2,
+        modules: vec![],
+        no_prompt: true,
+        force: false,
+        registry: None,
+        registry_auto_approve: false,
+        registry_android_api: 26,
+        registry_allow_unknown_version: true,
+    })
+    .unwrap();
+    // Write an adapter that matches the real desktop module differentially, verify, approve, publish
+    write(
+        &ws_a.join("modules/micro-kv/adapter.js"),
+        r#"module.exports = { echo(x) { return String(x); } };"#,
+    );
+    crate::repair::cmd_verify(&ws_a, "micro-kv", None, Some(ref_dir.clone())).unwrap();
+    crate::repair::cmd_approve(&ws_a, "micro-kv").unwrap();
+    let pub_out = reg
+        .publish(&PublishRequest {
+            workspace: &ws_a,
+            spec: "micro-kv",
+            version: Some("1.0.0".into()),
+            module_versions: "^1.0.0".into(),
+            min_android_api: 26,
+            capabilities: vec![],
+            limitations: vec![],
+            dependencies: vec![],
+        })
+        .unwrap();
+    let PublishOutcome::Published(entry) = pub_out else { panic!("expected Published") };
+    assert_eq!(entry.evidence.confidence(), Confidence::DifferentialVerified);
+
+    // App B reuses micro-kv@1.0.0 with 0 generator invocations against the real Node reference
+    let app_b = tmp.path().join("app-b");
+    write(
+        &app_b.join("package.json"),
+        r#"{"name":"app-b","version":"1.0.0","main":"main.js","dependencies":{"micro-kv":"^1.2.0"}}"#,
+    );
+    write(&app_b.join("node_modules/micro-kv/package.json"), r#"{"name":"micro-kv","version":"1.2.0"}"#);
+    write(
+        &app_b.join("main.js"),
+        r#"const kv = require('micro-kv'); kv.echo('world');"#,
+    );
+    let ws_b = tmp.path().join("ws-b");
+    crate::repair::cmd_run(&crate::repair::RunOptions {
+        input: app_b,
+        workspace: ws_b.clone(),
+        gaps_files: vec![],
+        workload: None,
+        generator: crate::repair::generator::Generator::External("exit 1".into()),
+        reference_bin: None,
+        reference_dir: Some(ref_dir),
+        max_attempts: 1,
+        modules: vec![],
+        no_prompt: true,
+        force: false,
+        registry: Some(reg.root().to_path_buf()),
+        registry_auto_approve: true,
+        registry_android_api: 26,
+        registry_allow_unknown_version: false,
+    })
+    .unwrap();
+    let state_b = crate::repair::load_state(&ws_b).unwrap();
+    assert_eq!(state_b.modules["micro-kv"].generator_invocations, 0);
+    assert_eq!(state_b.modules["micro-kv"].status, "approved");
+}
+
+mod proptests {
+    use super::*;
+    use crate::repair::registry::model::{decrypt_signing_key, encrypt_signing_key, generate_key, DelegationCert, DELEGATION_SCHEMA};
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(20))]
+
+        #[test]
+        fn pbt_registry_encrypted_key_and_delegation(
+            pass in "[a-zA-Z0-9!@#$%^&*]{6,24}",
+            wrong_pass in "[a-zA-Z0-9]{1,5}",
+            scope_prefix in "[a-z]{3,8}",
+        ) {
+            let sk = generate_key().unwrap();
+            let env = encrypt_signing_key(&sk, &pass).unwrap();
+            let recovered = decrypt_signing_key(&env, &pass).unwrap();
+            prop_assert_eq!(sk.to_bytes(), recovered.to_bytes());
+            prop_assert!(decrypt_signing_key(&env, &wrong_pass).is_err());
+
+            let delegate = generate_key().unwrap();
+            let mut cert = DelegationCert {
+                schema: DELEGATION_SCHEMA.into(),
+                delegator_key_id: String::new(),
+                delegator_public_key: String::new(),
+                delegate_key_id: key_id(&delegate.verifying_key()),
+                delegate_public_key: hex_encode(delegate.verifying_key().as_bytes()),
+                scope: format!("{scope_prefix}-*"),
+                created_at: 100,
+                expires_at: 200,
+                signature: None,
+            };
+            cert.sign(&sk).unwrap();
+            let allowed_mod = format!("{scope_prefix}-helper");
+            prop_assert!(cert.verify(&sk.verifying_key(), 150, &allowed_mod).is_ok());
+            // Expired fails
+            prop_assert!(cert.verify(&sk.verifying_key(), 250, &allowed_mod).is_err());
+            // Out-of-scope module fails
+            prop_assert!(cert.verify(&sk.verifying_key(), 150, "unrelated-module").is_err());
+        }
+    }
+}

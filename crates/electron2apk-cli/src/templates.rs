@@ -1198,6 +1198,9 @@ public final class MainActivity extends Activity {{
             if (!snapshot.isNull("runtimeHeapBytes")) {{
                 record.put("runtimeHeapBytes", snapshot.getLong("runtimeHeapBytes"));
             }}
+            if (!snapshot.isNull("boaHeapBytes")) {{
+                record.put("boaHeapBytes", snapshot.getLong("boaHeapBytes"));
+            }}
             Log.i("E2aInspector", record.toString());
         }} catch (org.json.JSONException ignored) {{}}
     }}
@@ -1797,5 +1800,249 @@ mod tests {
         assert!(!adapters.contains("\"rwt\", \"wt\", \"w\""));
         assert!(adapters.contains("new String[]{\"rwt\", \"wt\"}"));
     }
-}
 
+    // -----------------------------------------------------------------------------------
+    // Renderer half of the WebMessageChannel bridge, executed for real.
+    //
+    // The preload JS is assembled inside MainActivity.java at runtime. These tests extract
+    // the exact `prelude` string expression from the generated Java, evaluate its literal
+    // concatenation, and run it under Node with a real `MessageChannel`. The Java half
+    // (onMessage routing, isAllowedAppChannel) and the Rust worker are not exercised here;
+    // they need a device (see the device_smoke test) or the host session tests.
+    // -----------------------------------------------------------------------------------
+
+    const TEST_MAGIC: &str = "__e2a_port_init__:test-secret";
+
+    fn parse_java_string(chars: &[char], i: &mut usize) -> String {
+        assert_eq!(chars[*i], '"');
+        *i += 1;
+        let mut out = String::new();
+        while chars[*i] != '"' {
+            if chars[*i] == '\\' {
+                *i += 1;
+                match chars[*i] {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    '"' => out.push('"'),
+                    '\'' => out.push('\''),
+                    '\\' => out.push('\\'),
+                    'u' => {
+                        let hex: String = chars[*i + 1..*i + 5].iter().collect();
+                        out.push(char::from_u32(u32::from_str_radix(&hex, 16).unwrap()).unwrap());
+                        *i += 4;
+                    }
+                    other => panic!("unsupported Java escape \\{other}"),
+                }
+            } else {
+                out.push(chars[*i]);
+            }
+            *i += 1;
+        }
+        *i += 1;
+        out
+    }
+
+    /// Evaluate the Java `prelude` concatenation with the given values for its non-literal parts.
+    fn extract_preload(java: &str, inspector: bool, user_preload: &str) -> String {
+        let start = java.find("String prelude =").expect("prelude declaration") + "String prelude =".len();
+        let end = start + java[start..].find("return prelude;").expect("prelude return");
+        let expr = &java[start..end];
+        let expr = &expr[..expr.rfind(';').expect("prelude terminator")];
+        let chars: Vec<char> = expr.chars().collect();
+        let mut i = 0;
+        let mut out = String::new();
+        while i < chars.len() {
+            let c = chars[i];
+            if c.is_whitespace() || c == '+' {
+                i += 1;
+            } else if c == '"' {
+                out.push_str(&parse_java_string(&chars, &mut i));
+            } else {
+                let mut depth = 0i32;
+                let begin = i;
+                while i < chars.len() && !(depth == 0 && (chars[i] == '+' || chars[i].is_whitespace())) {
+                    if chars[i] == '(' { depth += 1; }
+                    if chars[i] == ')' { depth -= 1; }
+                    i += 1;
+                }
+                let ident: String = chars[begin..i].iter().collect();
+                let value = match ident.as_str() {
+                    "inspectorEnabled" => inspector.to_string(),
+                    "touchHook" => "  const touchOverlay = null;\n".to_string(),
+                    "mobileHook" => String::new(),
+                    "userPreload" => user_preload.to_string(),
+                    "JSONObject.quote(bridgeInitMagic)" => serde_json::to_string(TEST_MAGIC).unwrap(),
+                    "JSONObject.quote(ORIGIN_URI_STR)" => "\"https://appassets.electron2apk.local\"".to_string(),
+                    other => panic!("prelude references an unmodelled Java expression `{other}`; update this test"),
+                };
+                out.push_str(&value);
+            }
+        }
+        out
+    }
+
+    /// Node harness: a minimal `window` whose `message` listeners receive synthetic init events,
+    /// and a real MessageChannel whose port1 plays the Java side.
+    const NODE_HARNESS: &str = r#"
+const fs = require('fs');
+const [preloadPath, planPath] = process.argv.slice(2);
+const plan = JSON.parse(fs.readFileSync(planPath, 'utf8'));
+const listeners = [];
+const window = {
+  addEventListener: (t, fn) => { if (t === 'message') listeners.push(fn); },
+  removeEventListener: (t, fn) => { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); },
+};
+globalThis.window = window;
+const preloadSrc = fs.readFileSync(preloadPath, 'utf8');
+new Function('window', 'performance', preloadSrc)(window, performance);
+const ipc = window.__test_ipc;
+const { port1: javaSide, port2: rendererSide } = new MessageChannel();
+const wire = [];
+const out = { handshakes: [], wire, results: [], strayRepliesIgnored: true };
+javaSide.on('message', (raw) => {
+  const pkt = JSON.parse(raw);
+  if (pkt.type === 'telemetry') return;
+  wire.push(pkt);
+  if (pkt.type !== 'invoke') return;
+  const arg0 = JSON.parse(pkt.args)[0] || {};
+  const resp = arg0.fail ? { ok: false, error: 'handler threw: ' + arg0.tag } : { ok: true, data: { echo: JSON.parse(pkt.args) } };
+  const reply = JSON.stringify({ type: 'ipcResult', reqId: pkt.reqId, resp: JSON.stringify(resp) });
+  javaSide.postMessage(reply);
+  if (plan.duplicateReplies) javaSide.postMessage(reply);
+  if (plan.strayReply) javaSide.postMessage(JSON.stringify({ type: 'ipcResult', reqId: 999999, resp: '{"ok":true,"data":1}' }));
+});
+function dispatch(ev) {
+  for (const fn of [...listeners]) fn(Object.assign({ stopImmediatePropagation() {} }, ev));
+}
+(async () => {
+  // Hostile or malformed init attempts must never bind the bridge.
+  for (const h of plan.hostile) {
+    const { port1, port2 } = new MessageChannel();
+    let leaked = false;
+    port1.on('message', () => { leaked = true; });
+    dispatch({ origin: h.origin, source: h.source ? {} : null, data: h.magic ? plan.magic : 'wrong-secret', ports: h.port ? [port2] : [] });
+    ipc.send('probe:hostile', h.origin);
+    await new Promise((r) => setTimeout(r, 5));
+    out.handshakes.push({ ...h, bound: leaked });
+    port1.close();
+  }
+  // A bound hostile port swallows later traffic; report now instead of waiting on the watchdog.
+  if (out.handshakes.some((h) => h.bound)) { process.stdout.write(JSON.stringify(out)); process.exit(0); }
+  // Calls issued before the genuine handshake are queued, then flushed in order.
+  const promises = [];
+  for (const op of plan.ops) {
+    if (op.kind === 'send') { ipc.send(op.channel, op.payload); promises.push(null); }
+    else promises.push(ipc.invoke(op.channel, op.payload).then((d) => ({ ok: true, d }), (e) => ({ ok: false, isError: e instanceof Error, message: e.message })));
+  }
+  dispatch({ origin: 'https://appassets.electron2apk.local', source: null, data: plan.magic, ports: [rendererSide] });
+  for (const p of promises) out.results.push(p ? await p : null);
+  await new Promise((r) => setTimeout(r, 20));
+  javaSide.close();
+  process.stdout.write(JSON.stringify(out));
+  process.exit(0);
+})();
+// A bridge regression can leave ports open; report what was observed instead of hanging.
+setTimeout(() => { out.timedOut = true; process.stdout.write(JSON.stringify(out)); process.exit(0); }, 8000);
+"#;
+
+    fn node_available() -> bool {
+        std::process::Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success())
+    }
+
+    fn run_preload_plan(plan: &serde_json::Value) -> serde_json::Value {
+        let java = main_activity_java("T", "t", "1.0.0", "main.js", "index.html", Some("preload.js"), "#000000", "s", "[]", false);
+        // The user preload exposes the shimmed ipcRenderer to the harness.
+        let preload = extract_preload(&java, false, "window.__test_ipc = require('electron').ipcRenderer;");
+        let dir = tempfile::tempdir().unwrap();
+        let (pre, pl, harness) = (dir.path().join("preload.js"), dir.path().join("plan.json"), dir.path().join("h.cjs"));
+        std::fs::write(&pre, preload).unwrap();
+        std::fs::write(&pl, plan.to_string()).unwrap();
+        std::fs::write(&harness, NODE_HARNESS).unwrap();
+        let out = std::process::Command::new("node").arg(&harness).arg(&pre).arg(&pl).output().unwrap();
+        assert!(out.status.success(), "node harness failed: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    #[test]
+    fn preload_extraction_matches_generated_java() {
+        let java = main_activity_java("T", "t", "1.0.0", "main.js", "index.html", Some("preload.js"), "#000000", "s", "[]", false);
+        let js = extract_preload(&java, true, "/*user*/");
+        assert!(js.contains("ev.source !== null"));
+        assert!(js.contains(&serde_json::to_string(TEST_MAGIC).unwrap()));
+        assert!(js.contains("const inspectorEnabled = true;"));
+        assert!(js.contains("/*user*/"));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(12))]
+
+        /// bridge-ipc: request IDs, exactly-once settlement, mixed send/invoke wire order,
+        /// thrown-error shape, payload round trip, and handshake denial, all on the real preload.
+        #[test]
+        fn pbt_webmessage_preload_bridge(
+            ops in proptest::collection::vec((proptest::prelude::any::<bool>(), proptest::prelude::any::<bool>(), "[a-z]{1,6}", -1000i64..1000), 1..8),
+            duplicate_replies in proptest::prelude::any::<bool>(),
+            stray_reply in proptest::prelude::any::<bool>(),
+        ) {
+            if !node_available() {
+                eprintln!("skipping pbt_webmessage_preload_bridge: Node.js not found");
+                return Ok(());
+            }
+            let ops_json: Vec<serde_json::Value> = ops.iter().enumerate().map(|(i, (is_send, fail, tag, n))| serde_json::json!({
+                "kind": if *is_send { "send" } else { "invoke" },
+                "fail": fail,
+                "tag": format!("{tag}{i}"),
+                "channel": format!("app:{tag}"),
+                "payload": { "n": n, "s": tag, "nested": [i, null, true], "fail": fail, "tag": format!("{tag}{i}") },
+            })).collect();
+            let hostile = serde_json::json!([
+                { "origin": "https://evil.example", "source": false, "magic": true, "port": true },
+                { "origin": "https://appassets.electron2apk.local", "source": true, "magic": true, "port": true },
+                { "origin": "https://appassets.electron2apk.local", "source": false, "magic": false, "port": true },
+                { "origin": "https://appassets.electron2apk.local", "source": false, "magic": true, "port": false },
+            ]);
+            let plan = serde_json::json!({
+                "magic": TEST_MAGIC, "ops": ops_json,
+                "duplicateReplies": duplicate_replies, "strayReply": stray_reply, "hostile": hostile,
+            });
+            let out = run_preload_plan(&plan);
+
+            for h in out["handshakes"].as_array().unwrap() {
+                proptest::prop_assert_eq!(&h["bound"], &serde_json::json!(false), "hostile init bound the bridge: {}", h);
+            }
+            // A watchdog exit means some call never settled; that is a failure, not a partial pass.
+            proptest::prop_assert!(out["timedOut"].is_null(), "harness timed out: {}", out);
+            proptest::prop_assert_eq!(out["results"].as_array().unwrap().len(), ops.len());
+            // Wire order equals call order (sends and invokes interleaved), and nothing else leaks.
+            let wire = out["wire"].as_array().unwrap();
+            let app_wire: Vec<&serde_json::Value> = wire.iter().filter(|p| p["channel"].as_str().is_some_and(|c| c.starts_with("app:"))).collect();
+            proptest::prop_assert_eq!(app_wire.len(), ops.len());
+            let mut expected_req = 1u64;
+            for ((is_send, _, tag, _), pkt) in ops.iter().zip(&app_wire) {
+                proptest::prop_assert_eq!(pkt["type"].as_str(), Some(if *is_send { "send" } else { "invoke" }));
+                proptest::prop_assert_eq!(pkt["channel"].as_str().unwrap(), format!("app:{tag}"));
+                if !*is_send {
+                    proptest::prop_assert_eq!(pkt["reqId"].as_u64(), Some(expected_req));
+                    expected_req += 1;
+                }
+            }
+            // The hostile-phase probes were queued, then flushed ahead of the app traffic.
+            proptest::prop_assert_eq!(wire.iter().filter(|p| p["channel"] == "probe:hostile").count(), 4);
+            // Each invoke settles exactly once with the right shape; duplicate/stray replies are ignored.
+            let results = out["results"].as_array().unwrap();
+            for ((i, (is_send, fail, tag, n)), r) in ops.iter().enumerate().zip(results) {
+                if *is_send {
+                    proptest::prop_assert!(r.is_null());
+                } else if *fail {
+                    proptest::prop_assert_eq!(&r["ok"], &serde_json::json!(false));
+                    proptest::prop_assert_eq!(&r["isError"], &serde_json::json!(true));
+                    proptest::prop_assert_eq!(r["message"].as_str().unwrap(), format!("handler threw: {tag}{i}"));
+                } else {
+                    proptest::prop_assert_eq!(&r["d"]["echo"][0]["n"], &serde_json::json!(n));
+                    proptest::prop_assert_eq!(&r["d"]["echo"][0]["nested"], &serde_json::json!([i, null, true]));
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,18 @@
+{
+  "schema": "e2a.mirror.workflow/v1",
+  "name": "voltpad-adapters",
+  "settleMs": 300,
+  "desktopStubs": [
+    "keytar",
+    "node-pty"
+  ],
+  "steps": [
+    {
+      "invoke": "adapters:selftest",
+      "timeoutMs": 5000
+    }
+  ],
+  "volatile": [
+    "updatedAt"
+  ]
+}

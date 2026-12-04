@@ -1,5 +1,7 @@
 mod apk_builder;
+mod convert;
 mod inspector;
+mod mirror;
 mod parity;
 mod passport;
 mod repair;
@@ -160,6 +162,12 @@ enum Commands {
         /// Include a generated parity report summary in the build result
         #[arg(long)]
         parity_report: Option<PathBuf>,
+        /// Automatically generate a signed TrustDNA passport into this directory after building
+        #[arg(long, value_name = "DIR")]
+        passport: Option<PathBuf>,
+        /// Lazarus Registry used to sign and link adapter provenance when --passport is set
+        #[arg(long, value_name = "DIR")]
+        registry: Option<PathBuf>,
     },
     /// Autonomous Compatibility Repair Engine: capture gaps, generate + differentially test adapters
     Repair {
@@ -178,6 +186,49 @@ enum Commands {
         root: Option<PathBuf>,
         #[command(subcommand)]
         action: RegistryAction,
+    },
+    /// Resumable pipeline: analyze -> repair (approval gate) -> build -> passport -> mirror -> report
+    Convert {
+        input: PathBuf,
+        #[arg(short, long, default_value = "dist/convert")]
+        output: PathBuf,
+        /// Ghost Mirror workflow to verify the converted runtime against a desktop reference
+        #[arg(long)]
+        workflow: Option<PathBuf>,
+        /// Lazarus Registry for adapter reuse and the passport signing identity
+        #[arg(long)]
+        registry: Option<PathBuf>,
+        #[arg(long)]
+        skip_repair: bool,
+        /// Ignore saved stage state and start over
+        #[arg(long)]
+        force: bool,
+    },
+    /// Ghost Mirror: replay one workflow on a desktop reference and the APK runtime, then compare
+    Mirror {
+        #[command(subcommand)]
+        action: MirrorAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum MirrorAction {
+    /// Record the workflow on both targets, compare steps and userData state, write a golden
+    Compare {
+        input: PathBuf,
+        #[arg(long)]
+        workflow: PathBuf,
+        #[arg(short, long, default_value = "dist/mirror")]
+        output: PathBuf,
+        /// Node.js binary for the desktop reference
+        #[arg(long)]
+        node: Option<String>,
+    },
+    /// Regression test: replay a golden on the APK runtime and fail on any divergence
+    Check {
+        input: PathBuf,
+        #[arg(long)]
+        golden: PathBuf,
     },
 }
 
@@ -219,7 +270,7 @@ enum PassportAction {
     Inspect { passport: PathBuf },
     /// List the differences between two passports
     Compare { a: PathBuf, b: PathBuf },
-    /// Render a passport as md, html, cyclonedx, or manifest
+    /// Render a passport as md, html, cyclonedx, manifest, attestation, or qr
     Export {
         passport: PathBuf,
         #[arg(long, default_value = "md")]
@@ -227,6 +278,10 @@ enum PassportAction {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Render a terminal QR lookup code for a signed passport
+    Qr { passport: PathBuf },
+    /// Build an input twice and compare deterministic APK/runtime/policy facts
+    Reproduce { input: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -276,12 +331,45 @@ enum RegistryAction {
         #[arg(long)]
         allow_unknown_version: bool,
     },
-    /// Import signed entries from another registry directory
+    /// Import signed entries from another registry directory or http:// URL
     Sync {
-        from: PathBuf,
+        from: String,
+        /// Bearer token when syncing from an authenticated http:// registry
+        #[arg(long)]
+        token: Option<String>,
         /// Also apply the remote's revocations
         #[arg(long)]
         apply_revocations: bool,
+    },
+    /// Serve this registry over authenticated HTTP (GET /v1/bundle.json)
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: std::net::IpAddr,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Required Bearer token clients must supply
+        #[arg(long)]
+        token: String,
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+        #[arg(long, default_value_t = 16)]
+        max_requests: usize,
+    },
+    /// Encrypt identity/signing.key at rest using E2A_KEY_PASSPHRASE (ChaCha20-Poly1305)
+    ProtectKey,
+    /// Rotate the local signing key and emit a signed delegation certificate
+    RotateKey {
+        #[arg(long, default_value_t = 90)]
+        days: u64,
+    },
+    /// Delegate signing authority to another Ed25519 public key for a module scope
+    Delegate {
+        #[arg(long)]
+        to_pubkey: String,
+        #[arg(long, default_value = "*")]
+        scope: String,
+        #[arg(long, default_value_t = 30)]
+        days: u64,
     },
     /// Revoke id@version so it can no longer be reused
     Revoke {
@@ -310,6 +398,8 @@ fn cmd_passport(action: PassportAction) -> Result<(), String> {
         PassportAction::Inspect { passport: p } => passport::cmd_inspect(&p),
         PassportAction::Compare { a, b } => passport::cmd_compare(&a, &b),
         PassportAction::Export { passport: p, format, output } => passport::cmd_export(&p, &format, output.as_deref()),
+        PassportAction::Qr { passport: p } => passport::cmd_qr(&p),
+        PassportAction::Reproduce { input } => passport::cmd_reproduce(&input),
     }
 }
 
@@ -372,9 +462,13 @@ fn cmd_registry(root: Option<PathBuf>, action: RegistryAction) -> Result<(), Str
         RegistryAction::Resolve { input, android_api, allow_unknown_version } => {
             reg::cmd_resolve(&r, &input, android_api, allow_unknown_version)
         }
-        RegistryAction::Sync { from, apply_revocations } => {
-            let rep = r.sync_from(&from, apply_revocations)?;
-            println!("Sync from {}", from.display());
+        RegistryAction::Sync { from, token, apply_revocations } => {
+            let rep = if from.starts_with("http://") {
+                r.sync_http(&from, token.as_deref(), apply_revocations)?
+            } else {
+                r.sync_from(Path::new(&from), apply_revocations)?
+            };
+            println!("Sync from {from}");
             println!("  imported    : {}", rep.imported.len());
             for k in &rep.imported {
                 println!("    + {k}");
@@ -405,6 +499,31 @@ fn cmd_registry(root: Option<PathBuf>, action: RegistryAction) -> Result<(), Str
         RegistryAction::Trust { key } => {
             let id = r.trust_key(&key)?;
             println!("Trusted signer {id}");
+            Ok(())
+        }
+        RegistryAction::Serve { bind, port, token, timeout, max_requests } => {
+            let listener = std::net::TcpListener::bind((bind, port)).map_err(|e| e.to_string())?;
+            let addr = listener.local_addr().map_err(|e| e.to_string())?;
+            println!("Serving Lazarus Registry on http://{addr}/v1/bundle.json (Bearer auth enabled)");
+            let n = reg::serve_http_once_or_until(listener, &r, &token, max_requests, std::time::Duration::from_secs(timeout))?;
+            println!("Registry server handled {n} request(s).");
+            Ok(())
+        }
+        RegistryAction::ProtectKey => {
+            let pass = std::env::var("E2A_KEY_PASSPHRASE")
+                .map_err(|_| "Set E2A_KEY_PASSPHRASE before running `registry protect-key`".to_string())?;
+            let kid = r.protect_key(&pass)?;
+            println!("Encrypted identity/signing.key (keyId={kid}) with ChaCha20-Poly1305.");
+            Ok(())
+        }
+        RegistryAction::RotateKey { days } => {
+            let (old_id, new_id) = r.rotate_key(days)?;
+            println!("Rotated signing key: {old_id} -> {new_id} (delegation valid {days} days)");
+            Ok(())
+        }
+        RegistryAction::Delegate { to_pubkey, scope, days } => {
+            let cert = r.delegate_key(&to_pubkey, &scope, days)?;
+            println!("Delegated '{}' to key {} for {days} days (signed by {})", cert.scope, cert.delegate_key_id, cert.delegator_key_id);
             Ok(())
         }
         RegistryAction::Stats => reg::cmd_stats(&r),
@@ -832,6 +951,13 @@ fn main() {
         Commands::Repair { action } => cmd_repair(action),
         Commands::Registry { root, action } => cmd_registry(root, action),
         Commands::Passport { action } => cmd_passport(action),
+        Commands::Convert { input, output, workflow, registry, skip_repair, force } => convert::cmd_convert(&convert::ConvertOptions {
+            input, out: output, workflow, registry, skip_repair, force,
+        }),
+        Commands::Mirror { action } => match action {
+            MirrorAction::Compare { input, workflow, output, node } => mirror::cmd_compare(&input, &workflow, &output, node),
+            MirrorAction::Check { input, golden } => mirror::cmd_check(&input, &golden),
+        },
         Commands::PackAsar { dir, output } => pack_asar(&dir, &output)
             .map(|info| {
                 println!(
@@ -860,7 +986,10 @@ fn main() {
             touch_features,
             telemetry,
             parity_report,
+            passport: passport_dir,
+            registry: passport_registry,
         } => Toolchain::discover().and_then(|tc| {
+            let input_for_passport = input.clone();
             let report = build_apk(
                 &tc,
                 &BuildOptions {
@@ -914,6 +1043,25 @@ fn main() {
                 fmt_bytes(report.runtime_so_bytes)
             );
             println!("  Build Time   : {} ms (zero-Gradle)", report.elapsed_ms);
+            if let Some(out_dir) = passport_dir {
+                fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+                let key_opt = if passport_registry.is_none() {
+                    // Never place a private key next to the artifacts being shared.
+                    let dev_key = convert::dev_passport_key()?;
+                    println!("  Passport key : {} (local development key; use --registry for a managed identity)", dev_key.display());
+                    Some(dev_key)
+                } else {
+                    None
+                };
+                passport::cmd_generate(&passport::GenerateOptions {
+                    apk: report.output_apk.clone(),
+                    output_dir: out_dir,
+                    input: Some(input_for_passport),
+                    registry: passport_registry,
+                    key: key_opt,
+                    evidence: vec![],
+                })?;
+            }
             Ok(())
         }),
     };

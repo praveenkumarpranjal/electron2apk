@@ -1,0 +1,178 @@
+{
+ "label": "off",
+ "apk": "dist/device/voltpad-off.apk",
+ "apkSha256": "20eaff34890e654753a74293e022fe4c94aff5e5d6f6543c40c51290daa4edfd",
+ "device": {
+  "model": "sdk_gphone64_arm64",
+  "android": "15",
+  "abi": "arm64-v8a",
+  "kind": "emulator",
+  "webview": "com.google.android.webview, 124.0.6367.219"
+ },
+ "sampledAt": "2026-12-04T11:52:25.665Z",
+ "runs": [
+  {
+   "run": 1,
+   "pid": "5991",
+   "renderer": "6015",
+   "totalTimeMs": 231,
+   "scenarios": {
+    "cold": {
+     "appPssKb": 75454,
+     "rendererPssKb": 44716,
+     "longFrames": [
+      {
+       "type": "long-animation-frame",
+       "d": 92,
+       "s": 97,
+       "scripts": []
+      }
+     ]
+    },
+    "idle": {
+     "appPssKb": 79951,
+     "rendererPssKb": 50492,
+     "windowMs": 15000,
+     "longFrames": []
+    },
+    "edit": {
+     "appPssKb": 79979,
+     "rendererPssKb": 54296,
+     "typedChars": 100,
+     "longFrames": []
+    },
+    "ipcBench": {
+     "appPssKb": 81437,
+     "rendererPssKb": 54833,
+     "result": "100 IPC round-trips completed in 307.8 ms (3.08 ms/call avg)",
+     "longFrames": []
+    }
+   },
+   "telemetry": {
+    "engine": "Rust + Boa TC39 ESM (WebMessageChannel)",
+    "vmRssKb": 217704,
+    "threads": 59,
+    "uptimeMs": 28103,
+    "ipcCount": 106,
+    "avgIpcUs": 1418,
+    "lastIpcUs": 609,
+    "totalIpcUs": 150319,
+    "compatGapsCount": 0,
+    "runtimeHeapBytes": 2618788,
+    "boaHeapBytes": 2609628,
+    "boaHeapSource": "boa-scope-attributed-allocator"
+   }
+  },
+  {
+   "run": 2,
+   "pid": "6249",
+   "renderer": "6279",
+   "totalTimeMs": 288,
+   "scenarios": {
+    "cold": {
+     "appPssKb": 76211,
+     "rendererPssKb": 46329,
+     "longFrames": [
+      {
+       "type": "long-animation-frame",
+       "d": 92,
+       "s": 67,
+       "scripts": []
+      }
+     ]
+    },
+    "idle": {
+     "appPssKb": 78209,
+     "rendererPssKb": 50177,
+     "windowMs": 15000,
+     "longFrames": []
+    },
+    "edit": {
+     "appPssKb": 79858,
+     "rendererPssKb": 54500,
+     "typedChars": 100,
+     "longFrames": []
+    },
+    "ipcBench": {
+     "appPssKb": 80985,
+     "rendererPssKb": 55038,
+     "result": "100 IPC round-trips completed in 330.3 ms (3.30 ms/call avg)",
+     "longFrames": []
+    }
+   },
+   "telemetry": {
+    "engine": "Rust + Boa TC39 ESM (WebMessageChannel)",
+    "vmRssKb": 217292,
+    "threads": 58,
+    "uptimeMs": 27510,
+    "ipcCount": 106,
+    "avgIpcUs": 1134,
+    "lastIpcUs": 560,
+    "totalIpcUs": 120273,
+    "compatGapsCount": 0,
+    "runtimeHeapBytes": 2650880,
+    "boaHeapBytes": 2641720,
+    "boaHeapSource": "boa-scope-attributed-allocator"
+   }
+  },
+  {
+   "run": 3,
+   "pid": "6418",
+   "renderer": "6453",
+   "totalTimeMs": 309,
+   "scenarios": {
+    "cold": {
+     "appPssKb": 76314,
+     "rendererPssKb": 46224,
+     "longFrames": [
+      {
+       "type": "long-animation-frame",
+       "d": 219,
+       "s": 85,
+       "scripts": []
+      }
+     ]
+    },
+    "idle": {
+     "appPssKb": 77896,
+     "rendererPssKb": 50006,
+     "windowMs": 15000,
+     "longFrames": []
+    },
+    "edit": {
+     "appPssKb": 79203,
+     "rendererPssKb": 54084,
+     "typedChars": 100,
+     "longFrames": []
+    },
+    "ipcBench": {
+     "appPssKb": 80824,
+     "rendererPssKb": 54687,
+     "result": "100 IPC round-trips completed in 348.7 ms (3.49 ms/call avg)",
+     "longFrames": [
+      {
+       "type": "long-animation-frame",
+       "d": 72,
+       "s": 26698,
+       "scripts": []
+      }
+     ]
+    }
+   },
+   "telemetry": {
+    "engine": "Rust + Boa TC39 ESM (WebMessageChannel)",
+    "vmRssKb": 217012,
+    "threads": 60,
+    "uptimeMs": 27102,
+    "ipcCount": 106,
+    "avgIpcUs": 1588,
+    "lastIpcUs": 519,
+    "totalIpcUs": 168412,
+    "compatGapsCount": 0,
+    "runtimeHeapBytes": 2616716,
+    "boaHeapBytes": 2607556,
+    "boaHeapSource": "boa-scope-attributed-allocator"
+   }
+  }
+ ]
+}

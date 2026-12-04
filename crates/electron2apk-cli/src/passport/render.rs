@@ -197,6 +197,90 @@ fn uuid_from(hash: &str) -> String {
     )
 }
 
+const WORKSPACE_CARGO_LOCK: &str = include_str!("../../../../Cargo.lock");
+const ANDROID_RT_MANIFEST: &str = include_str!("../../../android-rt/Cargo.toml");
+
+/// Names under `[dev-dependencies]` in android-rt's manifest (not shipped in the runtime).
+fn android_rt_dev_dependencies() -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut in_dev = false;
+    for line in ANDROID_RT_MANIFEST.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_dev = t == "[dev-dependencies]";
+        } else if in_dev {
+            if let Some((name, _)) = t.split_once('=') {
+                out.insert(name.trim().to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Transitive closure of android-rt's non-dev dependencies, resolved from the tool's Cargo.lock.
+/// Feature- and target-independent: it can list optional or host-only crates that a given
+/// `.so` build did not compile in, so it over-approximates rather than omits.
+fn runtime_rust_crates() -> Vec<(String, String)> {
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    // (name, version) -> dependency specs ("name" or "name version")
+    let mut packages: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    let (mut name, mut version, mut deps, mut in_deps) = (None::<String>, None::<String>, Vec::new(), false);
+    let mut flush = |name: &mut Option<String>, version: &mut Option<String>, deps: &mut Vec<String>| {
+        if let (Some(n), Some(v)) = (name.take(), version.take()) {
+            packages.insert((n, v), std::mem::take(deps));
+        }
+        deps.clear();
+    };
+    for line in WORKSPACE_CARGO_LOCK.lines() {
+        let t = line.trim();
+        if t == "[[package]]" {
+            flush(&mut name, &mut version, &mut deps);
+            in_deps = false;
+        } else if let Some(rest) = t.strip_prefix("name = \"") {
+            name = rest.strip_suffix('"').map(String::from);
+        } else if let Some(rest) = t.strip_prefix("version = \"") {
+            version = rest.strip_suffix('"').map(String::from);
+        } else if t == "dependencies = [" {
+            in_deps = true;
+        } else if in_deps {
+            if t == "]" {
+                in_deps = false;
+            } else {
+                deps.push(t.trim_end_matches(',').trim_matches('"').to_string());
+            }
+        }
+    }
+    flush(&mut name, &mut version, &mut deps);
+
+    let resolve = |spec: &str| -> Option<(String, String)> {
+        let mut parts = spec.split_whitespace();
+        let n = parts.next()?;
+        match parts.next() {
+            Some(v) => Some((n.to_string(), v.to_string())),
+            None => packages.keys().find(|(pn, _)| pn == n).cloned(),
+        }
+    };
+    let dev = android_rt_dev_dependencies();
+    let Some(root) = packages.keys().find(|(n, _)| n == "android-rt").cloned() else {
+        return Vec::new();
+    };
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut queue: VecDeque<(String, String)> = packages[&root]
+        .iter()
+        .filter(|spec| !dev.contains(spec.split_whitespace().next().unwrap_or("")))
+        .filter_map(|spec| resolve(spec))
+        .collect();
+    while let Some(pkg) = queue.pop_front() {
+        if !seen.insert(pkg.clone()) {
+            continue;
+        }
+        if let Some(children) = packages.get(&pkg) {
+            queue.extend(children.iter().filter_map(|spec| resolve(spec)));
+        }
+    }
+    seen.into_iter().collect()
+}
+
 pub fn cyclonedx(p: &Passport) -> Result<String, String> {
     let hash = p.hash()?;
     let mut components: Vec<Value> = Vec::new();
@@ -232,6 +316,16 @@ pub fn cyclonedx(p: &Passport) -> Result<String, String> {
             "hashes": [{"alg": "SHA-256", "content": r.sha256}],
             "properties": [{"name": "e2a:cargo-features", "value": features(p)}],
         }));
+        for (crate_name, crate_ver) in runtime_rust_crates() {
+            components.push(json!({
+                "type": "library",
+                "bom-ref": format!("cargo:{crate_name}@{crate_ver}"),
+                "name": crate_name,
+                "version": crate_ver,
+                "purl": format!("pkg:cargo/{crate_name}@{crate_ver}"),
+                "properties": [{"name": "e2a:component-role", "value": "android-rt-crate"}],
+            }));
+        }
     }
     let bom = json!({
         "bomFormat": "CycloneDX",
@@ -248,7 +342,7 @@ pub fn cyclonedx(p: &Passport) -> Result<String, String> {
                 "hashes": [{"alg": "SHA-256", "content": p.apk.sha256}],
             },
             "properties": [
-                {"name": "e2a:sbom-scope", "value": "application dependencies declared in package.json, packaged adapters, and the native runtime library. Rust crate dependencies of the runtime are not enumerated."},
+                {"name": "e2a:sbom-scope", "value": "application dependencies declared in package.json, packaged adapters, the native runtime library, and the transitive closure of the runtime crate's non-dev Rust dependencies from the tool's Cargo.lock (feature- and target-independent, so it may list crates a given build did not compile in)."},
                 {"name": "e2a:passport-sha256", "value": hash},
             ],
         },
@@ -271,6 +365,61 @@ pub fn manifest(p: &Passport) -> Result<String, String> {
         "note": "Summary for lookup. Not independently signed. Verify with `electron2apk passport verify <apk> <passport>`.",
     });
     serde_json::to_string_pretty(&v).map_err(|e| e.to_string())
+}
+
+/// In-toto Statement (v1) for the APK subject, bundled with the passport's Ed25519 signature.
+/// This is NOT a DSSE envelope: the signature covers the passport's canonical signing bytes
+/// (carried base64 in `payload`), not the DSSE pre-authentication encoding of the statement.
+/// Verify by checking the signature over the decoded `payload`, then that it hashes to
+/// `statement.predicate.payloadSha256` and names the same APK digest as `statement.subject`.
+/// `passportSha256` is the hash of the full signed passport file (signature included).
+pub fn attestation(p: &Passport) -> Result<String, String> {
+    use base64::Engine as _;
+    let signer = p.signer.as_ref().ok_or("passport is unsigned")?;
+    let sig = p.signature.as_ref().ok_or("passport is unsigned")?;
+    let statement = json!({
+        "_type": "https://in-toto.io/Statement/v1",
+        "subject": [{
+            "name": p.apk.file_name,
+            "digest": { "sha256": p.apk.sha256 }
+        }],
+        "predicateType": "https://electron2apk.dev/attestation/trustdna/v1",
+        "predicate": {
+            "passportSha256": p.hash()?,
+            "payloadSha256": crate::repair::registry::model::sha256_hex(&p.signing_bytes()?),
+            "toolVersion": p.tool_version,
+            "generatedAt": p.generated_at,
+            "permissions": p.apk.permissions,
+            "permissionsMethod": p.apk.permissions_method,
+            "apksignerVerified": p.apk.apksigner_verified,
+        }
+    });
+    let payload_b64 = base64::engine::general_purpose::STANDARD.encode(p.signing_bytes()?);
+    let envelope = json!({
+        "schema": "e2a.attestation/v1",
+        "note": "in-toto Statement plus the passport Ed25519 signature over `payload`; not a DSSE envelope",
+        "payloadType": "application/vnd.electron2apk.passport+json",
+        "payload": payload_b64,
+        "statement": statement,
+        "signatures": [{
+            "keyid": signer.key_id,
+            "publicKey": signer.public_key,
+            "alg": sig.algorithm,
+            "sig": sig.value
+        }]
+    });
+    serde_json::to_string_pretty(&envelope).map_err(|e| e.to_string())
+}
+
+/// Compact QR lookup URI for a signed passport.
+pub fn qr_lookup_uri(p: &Passport) -> Result<String, String> {
+    let signer = p.signer.as_ref().ok_or("passport is unsigned")?;
+    Ok(format!(
+        "e2a://passport/v1?apk={}&passport={}&signer={}",
+        p.apk.sha256,
+        p.hash()?,
+        signer.key_id
+    ))
 }
 
 pub fn compare(a: &Passport, b: &Passport) -> Vec<String> {

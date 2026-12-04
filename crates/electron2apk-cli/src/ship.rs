@@ -84,6 +84,9 @@ fn serve(listener: TcpListener, download: &str, page_path: &str, page: &str,
             }
             Err(error) => return Err(error),
         };
+        // macOS and Windows hand out accepted sockets in the listener's non-blocking mode.
+        // Reads and writes below rely on blocking I/O bounded by their own timeouts.
+        if stream.set_nonblocking(false).is_err() { continue; }
         let Ok(path) = request_path(&mut stream, deadline) else { continue; };
         if path == download {
             if write_response(&mut stream, "200 OK", "application/vnd.android.package-archive",
@@ -127,4 +130,119 @@ pub fn run(options: BuildOptions, bind: Option<IpAddr>, port: u16, timeout: u64)
         .map_err(|e| e.to_string())?;
     println!("{}", if downloaded { "APK delivered. Transfer closed." } else { "Transfer expired." });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn http_get(addr: SocketAddr, path: &str) -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").unwrap();
+        s.flush().unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).unwrap();
+        let sep = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&resp[..sep]).into_owned();
+        let body = resp[sep + 4..].to_vec();
+        (head, body)
+    }
+
+    /// Regression: an APK larger than the socket send buffer must reach a client that sends its
+    /// request late and reads slowly (a phone on Wi-Fi). On macOS and Windows an accepted socket
+    /// inherits the listener's non-blocking mode, which used to abort the transfer with WouldBlock.
+    #[test]
+    fn ship_delivers_large_apk_to_late_slow_client() {
+        let apk: Vec<u8> = (0..8 * 1024 * 1024u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        let tok = token().unwrap();
+        let dl = format!("/{tok}/electron2apk.apk");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected = apk.clone();
+        let handle = thread::spawn(move || serve(listener, &dl, "/page/", "<html></html>", &apk, Duration::from_secs(20)).unwrap());
+        let mut s = TcpStream::connect(addr).unwrap();
+        thread::sleep(Duration::from_millis(150)); // request arrives after accept()
+        write!(s, "GET /{tok}/electron2apk.apk HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+        thread::sleep(Duration::from_millis(300)); // server fills the send buffer before we read
+        let mut resp = Vec::new();
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let n = s.read(&mut buf).unwrap();
+            if n == 0 { break; }
+            resp.extend_from_slice(&buf[..n]);
+            thread::sleep(Duration::from_micros(200));
+        }
+        let sep = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        assert_eq!(resp.len() - sep - 4, expected.len(), "APK truncated");
+        assert!(resp[sep + 4..] == expected[..]);
+        assert!(handle.join().unwrap(), "a complete download must close the transfer");
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(16))]
+
+        #[test]
+        fn pbt_ship_artifact_identity(apk_bytes in prop::collection::vec(any::<u8>(), 32..2048)) {
+            let sha = format!("{:x}", Sha256::digest(&apk_bytes));
+            let tok = token().unwrap();
+            let dl = format!("/{tok}/electron2apk.apk");
+            let qr = QrCode::new(format!("http://127.0.0.1:8080{dl}").as_bytes()).unwrap();
+            let html = page(&qr, &dl, &sha, apk_bytes.len());
+            prop_assert!(html.contains(&sha));
+            prop_assert!(html.contains(&dl));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let page_path = format!("/{tok}/");
+            let expected = apk_bytes.clone();
+            let handle = thread::spawn(move || {
+                serve(listener, &dl, &page_path, &html, &apk_bytes, Duration::from_secs(3)).unwrap()
+            });
+            let (head, body) = http_get(addr, &format!("/{tok}/electron2apk.apk"));
+            prop_assert!(head.starts_with("HTTP/1.1 200 OK"));
+            let body_sha = format!("{:x}", Sha256::digest(&body));
+            prop_assert_eq!(body, expected);
+            prop_assert_eq!(body_sha, sha);
+            prop_assert!(handle.join().unwrap());
+        }
+
+        #[test]
+        fn pbt_ship_transfer_lifecycle(
+            wrong_probe in "[a-z0-9]{4,12}",
+            should_download in any::<bool>(),
+        ) {
+            let tok = token().unwrap();
+            let dl = format!("/{tok}/electron2apk.apk");
+            let page_path = format!("/{tok}/");
+            let payload = b"PK\x03\x04signed-apk-bytes".to_vec();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let dl_clone = dl.clone();
+            let page_clone = page_path.clone();
+            let timeout = if should_download { Duration::from_secs(3) } else { Duration::from_millis(120) };
+            let handle = thread::spawn(move || {
+                serve(listener, &dl_clone, &page_clone, "<html>qr</html>", &payload, timeout).unwrap()
+            });
+
+            // Wrong token returns 404 without shutting down the server
+            let (head_404, _) = http_get(addr, &format!("/{wrong_probe}/electron2apk.apk"));
+            prop_assert!(head_404.starts_with("HTTP/1.1 404 Not Found"));
+
+            if should_download {
+                // QR page stays available before first APK download
+                let (head_page, _) = http_get(addr, &page_path);
+                prop_assert!(head_page.starts_with("HTTP/1.1 200 OK"));
+
+                // First valid APK download delivers bytes and immediately closes the listener
+                let (head_ok, body) = http_get(addr, &dl);
+                prop_assert!(head_ok.starts_with("HTTP/1.1 200 OK"));
+                prop_assert_eq!(body, b"PK\x03\x04signed-apk-bytes");
+                prop_assert!(handle.join().unwrap());
+                prop_assert!(TcpStream::connect(addr).is_err());
+            } else {
+                // Expiry without valid download closes cleanly and returns false
+                prop_assert!(!handle.join().unwrap());
+            }
+        }
+    }
 }

@@ -1,0 +1,17 @@
+{
+  "schema": "e2a.mirror.workflow/v1",
+  "name": "voltpad-notes-crud",
+  "settleMs": 300,
+  "volatile": ["updatedAt"],
+  "desktopStubs": ["keytar", "node-pty"],
+  "steps": [
+    { "invoke": "notes:list" },
+    { "invoke": "notes:save", "args": [{ "id": "mirror-1", "title": "Ghost", "body": "Unicode ✓ — ünïcødé\nline 2" }] },
+    { "invoke": "notes:save", "args": [{ "id": "mirror-2", "title": "", "body": "" }] },
+    { "invoke": "notes:list" },
+    { "invoke": "notes:delete", "args": ["mirror-2"] },
+    { "invoke": "notes:delete", "args": ["../../etc/passwd"] },
+    { "invoke": "notes:list" },
+    { "invoke": "bench:ipc", "args": [42] }
+  ]
+}

@@ -12,7 +12,7 @@ use electron2apk_rt::run_script_with_adapters;
 use electron2apk_rt::session::{run_app_session, run_concurrent_invokes, Workload, WorkloadStep};
 use proptest::prelude::*;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use electron2apk_rt::sha256_hex;
 use std::collections::BTreeMap;
 use std::fs;
 use std::time::Duration;
@@ -145,7 +145,7 @@ globalThis.__conformanceResultJson = JSON.stringify({{
 globalThis.__conformanceDone = true;
 "#
         ));
-        let expected_hash = format!("{:x}", Sha256::digest(&b));
+        let expected_hash = sha256_hex(&b);
         prop_assert_eq!(&v["names"], &json!([leaf]));
         prop_assert_eq!(v["size"].as_u64(), Some(b.len() as u64));
         prop_assert_eq!(&v["isFile"], &json!(true));
@@ -516,10 +516,10 @@ proptest! {
             model.sync_write(&path, payload, SafFault::None).unwrap();
             prop_assert!(model.trace.contains(&"ftruncate"));
             prop_assert!(model.trace.contains(&"fsync"));
-            last_hash = format!("{:x}", Sha256::digest(payload));
+            last_hash = sha256_hex(payload);
         }
         let reopened = model.provider_blobs.get("content://saf/42").unwrap();
-        let reopened_hash = format!("{:x}", Sha256::digest(reopened));
+        let reopened_hash = sha256_hex(reopened);
         prop_assert_eq!(reopened_hash, last_hash);
     }
 

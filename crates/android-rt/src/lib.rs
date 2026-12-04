@@ -463,9 +463,18 @@ fn host_b64_to_bytes(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
     bytes_to_uint8_array(bytes, ctx)
 }
 
+/// Lowercase hex-encoded SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    Sha256::digest(bytes).iter().fold(String::with_capacity(64), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
 fn host_sha256_typed(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let bytes = extract_typed_bytes(args.get_or_undefined(0), ctx)?;
-    Ok(JsValue::from(js_string!(format!("{:x}", Sha256::digest(&bytes)))))
+    Ok(JsValue::from(js_string!(sha256_hex(&bytes))))
 }
 
 fn host_read_file_b64(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -676,18 +685,14 @@ fn host_access(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
 
 fn host_sha256(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let data = arg_str(args, 0, ctx)?;
-    let mut hasher = Sha256::new();
-    hasher.update(data.as_bytes());
-    let digest = hasher.finalize();
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(JsValue::from(js_string!(hex)))
+    Ok(JsValue::from(js_string!(sha256_hex(data.as_bytes()))))
 }
 
 fn host_sha256_bytes(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let encoded = arg_str(args, 0, ctx)?;
     let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)
         .map_err(|error| js_err(error.to_string()))?;
-    Ok(JsValue::from(js_string!(format!("{:x}", Sha256::digest(bytes)))))
+    Ok(JsValue::from(js_string!(sha256_hex(bytes))))
 }
 
 fn host_random_uuid(_: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
@@ -2535,5 +2540,13 @@ mod tests {
         // Verify IPC channel validation blocks empty / control-char channels
         let bad = runtime_invoke_ipc("".into(), "[]".into());
         assert!(!bad.ok);
+    }
+
+    #[test]
+    fn sha256_hex_matches_known_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 }

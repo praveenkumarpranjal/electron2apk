@@ -1384,6 +1384,7 @@ pub fn serve_http_once_or_until(
             }
             Err(e) => return Err(e.to_string()),
         };
+        let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
         let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
         let mut req = [0u8; 4096];

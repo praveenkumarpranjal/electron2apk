@@ -10,48 +10,46 @@
   <div class="app-shell">
     <header class="topbar">
       <div class="brand">
-        <div class="brand-dot"></div>
+        <div class="brand-mark" aria-hidden="true">V</div>
         <div>
           <div class="brand-title">VoltPad</div>
-          <div class="brand-sub">Electron App on Rust + Android WebView</div>
+          <div class="brand-sub">Notes &amp; Kernel Workbench · Rust + Boa + WebView</div>
         </div>
       </div>
       <span class="pill" id="engine-pill">ZERO-NODE</span>
     </header>
 
-    <section class="metrics-grid">
-      <div class="metric-card accent">
-        <div class="metric-label">Process RAM (VmRSS)</div>
-        <div class="metric-value" id="m-rss">-- MB</div>
-        <div class="metric-foot">vs ~520 MB Desktop Electron</div>
-      </div>
-      <div class="metric-card">
-        <div class="metric-label">Rust JNI IPC Latency</div>
-        <div class="metric-value" id="m-ipc">-- µs</div>
-        <div class="metric-foot" id="m-ipc-count">0 calls executed</div>
-      </div>
-      <div class="metric-card">
-        <div class="metric-label">Host Kernel / ABI</div>
-        <div class="metric-value" id="m-arch">--</div>
-        <div class="metric-foot" id="m-kernel">Linux</div>
-      </div>
-      <div class="metric-card">
-        <div class="metric-label">Device RAM</div>
-        <div class="metric-value" id="m-mem">--</div>
-        <div class="metric-foot" id="m-cpus">-- cores</div>
-      </div>
-    </section>
-
-    <section class="bench-bar">
-      <button id="btn-bench" class="btn btn-primary">Run 100x Rust IPC Benchmark</button>
-      <button id="btn-selftest" class="btn btn-emerald">Run v0.4 Adapters Self-Test</button>
-      <button id="btn-refresh" class="btn btn-ghost">Refresh Telemetry</button>
-      <div class="bench-result" id="bench-out">Tap benchmark or adapters self-test to verify WebMessageChannel IPC, KeyInfo HW security, SQLite, zlib &amp; PTY.</div>
-    </section>
-
-    <section class="notes-panel">
+    <section class="panel">
       <div class="panel-head">
-        <h2>Native Kernel Terminal (node-pty · /dev/ptmx)</h2>
+        <div>
+          <h2>Notes</h2>
+          <p class="panel-sub">Markdown persisted via Rust <code>fs</code> &amp; Android SAF</p>
+        </div>
+        <div class="btn-group">
+          <button id="btn-import-saf" class="btn btn-ghost">Import</button>
+          <button id="btn-export-saf" class="btn btn-ghost">Export</button>
+          <button id="btn-new" class="btn btn-primary">+ New</button>
+        </div>
+      </div>
+
+      <div class="editor-box">
+        <input id="note-title" type="text" placeholder="Untitled note" />
+        <textarea id="note-body" rows="6" placeholder="Write Markdown saved directly via Rust fs.writeFileSync..."></textarea>
+        <div class="editor-actions">
+          <span class="hash-tag" id="note-hash">SHA-256: --</span>
+          <button id="btn-save" class="btn btn-primary">Save Note</button>
+        </div>
+      </div>
+
+      <div class="notes-list" id="notes-list"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <div>
+          <h2>Shell</h2>
+          <p class="panel-sub"><code>node-pty</code> · <code>/dev/ptmx</code></p>
+        </div>
         <span class="hash-tag" id="pty-status">PTY: booting...</span>
       </div>
       <div class="chip-row">
@@ -64,30 +62,47 @@
       <div class="term-input-row">
         <span class="term-prompt">$</span>
         <input id="term-cmd" type="text" placeholder="Type shell command (e.g. ls -la)..." />
-        <button id="btn-term-send" class="btn btn-emerald">Run</button>
+        <button id="btn-term-send" class="btn btn-primary">Run</button>
       </div>
     </section>
 
-    <section class="notes-panel">
+    <section class="panel">
       <div class="panel-head">
-        <h2>Native FS Notes Studio</h2>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button id="btn-import-saf" class="btn btn-ghost">Import SAF</button>
-          <button id="btn-export-saf" class="btn btn-ghost">Export SAF</button>
-          <button id="btn-new" class="btn btn-emerald">+ New Note</button>
+        <div>
+          <h2>Runtime Diagnostics</h2>
+          <p class="panel-sub">Live process telemetry &amp; adapter checks</p>
+        </div>
+        <button id="btn-refresh" class="btn btn-ghost">Refresh</button>
+      </div>
+
+      <div class="metrics-grid">
+        <div class="metric-card">
+          <div class="metric-label">Process RAM (VmRSS)</div>
+          <div class="metric-value" id="m-rss">-- MB</div>
+          <div class="metric-foot">vs ~520 MB Desktop Electron</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">Rust JNI IPC Latency</div>
+          <div class="metric-value" id="m-ipc">-- µs</div>
+          <div class="metric-foot" id="m-ipc-count">0 calls executed</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">Host Kernel / ABI</div>
+          <div class="metric-value" id="m-arch">--</div>
+          <div class="metric-foot" id="m-kernel">Linux</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">Device RAM</div>
+          <div class="metric-value" id="m-mem">--</div>
+          <div class="metric-foot" id="m-cpus">-- cores</div>
         </div>
       </div>
 
-      <div class="editor-box">
-        <input id="note-title" type="text" placeholder="Note title..." />
-        <textarea id="note-body" rows="5" placeholder="Write Markdown saved directly via Rust fs.writeFileSync..."></textarea>
-        <div class="editor-actions">
-          <span class="hash-tag" id="note-hash">SHA-256: --</span>
-          <button id="btn-save" class="btn btn-primary">Save to Android FS</button>
-        </div>
+      <div class="bench-bar">
+        <button id="btn-bench" class="btn btn-ghost">100x IPC Benchmark</button>
+        <button id="btn-selftest" class="btn btn-ghost">Adapters Self-Test</button>
       </div>
-
-      <div class="notes-list" id="notes-list"></div>
+      <div class="bench-result" id="bench-out">Tap benchmark or adapters self-test to verify WebMessageChannel IPC, KeyInfo HW security, SQLite, zlib &amp; PTY.</div>
     </section>
   </div>
 

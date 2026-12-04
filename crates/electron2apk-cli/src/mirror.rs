@@ -18,7 +18,6 @@ use electron2apk_rt::session::{run_app_session, StepOutcome, Workload, WorkloadS
 use electron2apk_rt::CompatGap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -196,9 +195,9 @@ fn snapshot_state(root: &Path, volatile: &[String]) -> Result<BTreeMap<String, S
             match serde_json::from_slice::<Value>(&bytes) {
                 Ok(mut v) => {
                     redact(&mut v, volatile);
-                    format!("{:x}", Sha256::digest(crate::repair::registry::model::canonical_json(&v).as_bytes()))
+                    crate::sha256_hex(crate::repair::registry::model::canonical_json(&v).as_bytes())
                 }
-                Err(_) => format!("{:x}", Sha256::digest(&bytes)),
+                Err(_) => crate::sha256_hex(&bytes),
             }
         };
         out.insert(rel, digest);

@@ -23,7 +23,33 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::{SystemTime, UNIX_EPOCH};
+use sha2::{Digest, Sha256};
 use toolchain::{find_runtime_so, Toolchain};
+
+/// Formats raw digest bytes as lowercase hexadecimal.
+pub(crate) fn bytes_to_hex(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    bytes.as_ref().iter().fold(String::with_capacity(bytes.as_ref().len() * 2), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// Computes the lowercase hex-encoded SHA-256 digest of `bytes`.
+pub(crate) fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
+    bytes_to_hex(Sha256::digest(bytes))
+}
+
+#[cfg(test)]
+mod hex_tests {
+    #[test]
+    fn sha256_hex_matches_known_vector() {
+        assert_eq!(
+            super::sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+}
 
 #[derive(Parser)]
 #[command(

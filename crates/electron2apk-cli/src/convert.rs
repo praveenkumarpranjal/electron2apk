@@ -47,12 +47,23 @@ pub struct ConvertOptions {
     pub force: bool,
 }
 
+fn update_from_reader(h: &mut Sha256, r: &mut impl std::io::Read) -> Result<(), String> {
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = r.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(());
+        }
+        h.update(&buf[..n]);
+    }
+}
+
 /// Content fingerprint of a file or directory tree (relative path + bytes, sorted).
 pub fn fingerprint(input: &Path) -> Result<String, String> {
     let mut h = Sha256::new();
     if input.is_file() {
         let mut f = fs::File::open(input).map_err(|e| e.to_string())?;
-        std::io::copy(&mut f, &mut h).map_err(|e| e.to_string())?;
+        update_from_reader(&mut h, &mut f)?;
     } else {
         for entry in walkdir::WalkDir::new(input).follow_links(false).sort_by_file_name() {
             let entry = entry.map_err(|e| e.to_string())?;
@@ -65,12 +76,12 @@ pub fn fingerprint(input: &Path) -> Result<String, String> {
             h.update([0]);
             if entry.file_type().is_file() {
                 let mut f = fs::File::open(entry.path()).map_err(|e| e.to_string())?;
-                std::io::copy(&mut f, &mut h).map_err(|e| e.to_string())?;
+                update_from_reader(&mut h, &mut f)?;
             }
             h.update([0xff]);
         }
     }
-    Ok(format!("{:x}", h.finalize()))
+    Ok(crate::bytes_to_hex(h.finalize()))
 }
 
 /// Development passport key kept outside any output directory.

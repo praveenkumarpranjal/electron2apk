@@ -1,6 +1,5 @@
 use crate::apk_builder::{build_apk, BuildOptions};
 use qrcode::{Color, QrCode};
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -113,7 +112,7 @@ pub fn run(options: BuildOptions, bind: Option<IpAddr>, port: u16, timeout: u64)
     let tc = crate::toolchain::Toolchain::discover()?;
     let report = build_apk(&tc, &options)?;
     let bytes = fs::read(&report.output_apk).map_err(|e| e.to_string())?;
-    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let sha256 = crate::sha256_hex(&bytes);
     let listener = TcpListener::bind(SocketAddr::new(address, port)).map_err(|e| e.to_string())?;
     let host = listener.local_addr().map_err(|e| e.to_string())?;
     let route = format!("/{}", token()?);
@@ -184,7 +183,7 @@ mod tests {
 
         #[test]
         fn pbt_ship_artifact_identity(apk_bytes in prop::collection::vec(any::<u8>(), 32..2048)) {
-            let sha = format!("{:x}", Sha256::digest(&apk_bytes));
+            let sha = crate::sha256_hex(&apk_bytes);
             let tok = token().unwrap();
             let dl = format!("/{tok}/electron2apk.apk");
             let qr = QrCode::new(format!("http://127.0.0.1:8080{dl}").as_bytes()).unwrap();
@@ -200,7 +199,7 @@ mod tests {
             });
             let (head, body) = http_get(addr, &format!("/{tok}/electron2apk.apk"));
             prop_assert!(head.starts_with("HTTP/1.1 200 OK"));
-            let body_sha = format!("{:x}", Sha256::digest(&body));
+            let body_sha = crate::sha256_hex(&body);
             prop_assert_eq!(body, expected);
             prop_assert_eq!(body_sha, sha);
             prop_assert!(handle.join().unwrap());

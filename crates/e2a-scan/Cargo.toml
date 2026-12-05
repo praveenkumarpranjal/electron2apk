@@ -8,7 +8,7 @@ repository.workspace = true
 
 [dependencies]
 asar-core = { path = "../asar-core" }
-oxc_allocator = "0.75"
+oxc_allocator = "0.161"
 oxc_ast = "0.75"
 oxc_ast_visit = "0.75"
 oxc_parser = "0.75"

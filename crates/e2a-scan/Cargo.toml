@@ -11,7 +11,7 @@ asar-core = { path = "../asar-core" }
 oxc_allocator = "0.75"
 oxc_ast = "0.75"
 oxc_ast_visit = "0.75"
-oxc_parser = "0.75"
+oxc_parser = "0.161"
 oxc_span = "0.75"
 oxc_syntax = "0.75"
 serde = { version = "1", features = ["derive"] }
